@@ -64,12 +64,6 @@ class TendonMaterialStatus(IntEnum):
     """Fallback sweeps did not satisfy the requested force tolerance."""
 
 
-TENDON_MATERIAL_SCRATCH_PER_SPAN = 19
-"""Double-precision scratch entries that a component solve needs per span."""
-
-TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN = 2
-"""Integer scratch entries that a component solve needs per span."""
-
 _EPS = wp.float64(2.220446049250313e-16)
 _UNBOUNDED = wp.float64(1.0e30)
 _HUGE = wp.float64(1.0e300)
@@ -101,22 +95,19 @@ def _redistribute_slack(
     status: wp.array[int],
     faces: wp.array[int],
     cache_valid: wp.array[int],
-    scratch: wp.array[wp.float64],
-    index_scratch: wp.array[int],
     n: int,
     tendon: int,
     offset: int,
     edge_offset: int,
     total: wp.float64,
 ):
-    # Scratch: result, fit, fit_error, block_sum, block_error [n each]; block_count, block_end [n each].
-    result = TENDON_MATERIAL_SCRATCH_PER_SPAN * offset
-    fit = result + n
-    fit_error = fit + n
-    block_sum = fit_error + n
-    block_error = block_sum + n
-    block_count = TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN * offset
-    block_end = block_count + n
+    result = wp.empty(shape=32, dtype=wp.float64)
+    fit = wp.empty(shape=32, dtype=wp.float64)
+    fit_error = wp.empty(shape=32, dtype=wp.float64)
+    block_sum = wp.empty(shape=32, dtype=wp.float64)
+    block_error = wp.empty(shape=32, dtype=wp.float64)
+    block_count = wp.empty(shape=32, dtype=int)
+    block_end = wp.empty(shape=32, dtype=int)
 
     zero = wp.float64(0.0)
     unchanged = bool(True)
@@ -139,7 +130,7 @@ def _redistribute_slack(
             unchanged = False
     if unchanged:
         for i in range(n):
-            scratch[result + i] = wp.float64(initial[offset + i])
+            result[i] = wp.float64(initial[offset + i])
     else:
         # Two-component arithmetic is not an arbitrary-precision accumulator.
         if maximum_input > _SLACK_RANGE * minimum_input:
@@ -160,40 +151,38 @@ def _redistribute_slack(
             prefix, prefix_error = _two_sum(prefix, prefix_error, wp.float64(initial[offset + i]))
             prefix, prefix_error = _two_sum(prefix, prefix_error, -wp.min(wp.float64(upper[offset + i]), zero))
             # Retain the low part: large opposite prefixes may cancel only after pooling.
-            scratch[block_sum + blocks] = -prefix
-            scratch[block_error + blocks] = -prefix_error
-            index_scratch[block_count + blocks] = 1
-            index_scratch[block_end + blocks] = i + 1
+            block_sum[blocks] = -prefix
+            block_error[blocks] = -prefix_error
+            block_count[blocks] = 1
+            block_end[blocks] = i + 1
             blocks += 1
             while blocks > 1:
                 left = blocks - 2
                 right = blocks - 1
-                left_count = wp.float64(index_scratch[block_count + left])
-                right_count = wp.float64(index_scratch[block_count + right])
-                left_sum = scratch[block_sum + left]
-                right_sum = scratch[block_sum + right]
+                left_count = wp.float64(block_count[left])
+                right_count = wp.float64(block_count[right])
+                left_sum = block_sum[left]
+                right_sum = block_sum[right]
                 left_mean = left_sum / left_count
                 right_mean = right_sum / right_count
-                left_error = (_fma(-left_mean, left_count, left_sum) + scratch[block_error + left]) / left_count
-                right_error = (_fma(-right_mean, right_count, right_sum) + scratch[block_error + right]) / right_count
+                left_error = (_fma(-left_mean, left_count, left_sum) + block_error[left]) / left_count
+                right_error = (_fma(-right_mean, right_count, right_sum) + block_error[right]) / right_count
                 if (left_mean - right_mean) + (left_error - right_error) <= zero:
                     break
                 merged = left_sum + right_sum
                 correction = (right_sum - merged) + left_sum
                 if wp.abs(left_sum) >= wp.abs(right_sum):
                     correction = (left_sum - merged) + right_sum
-                scratch[block_error + left] = scratch[block_error + left] + (scratch[block_error + right] + correction)
-                scratch[block_sum + left] = merged
-                index_scratch[block_count + left] = (
-                    index_scratch[block_count + left] + index_scratch[block_count + right]
-                )
-                index_scratch[block_end + left] = index_scratch[block_end + right]
+                block_error[left] = block_error[left] + (block_error[right] + correction)
+                block_sum[left] = merged
+                block_count[left] = block_count[left] + block_count[right]
+                block_end[left] = block_end[right]
                 blocks -= 1
         first = int(0)
         for b in range(blocks):
-            count = wp.float64(index_scratch[block_count + b])
-            mean = scratch[block_sum + b] / count
-            mean_error = (_fma(-mean, count, scratch[block_sum + b]) + scratch[block_error + b]) / count
+            count = wp.float64(block_count[b])
+            mean = block_sum[b] / count
+            mean_error = (_fma(-mean, count, block_sum[b]) + block_error[b]) / count
             value = wp.float64(mean)
             value_error = wp.float64(mean_error)
             if mean + mean_error < zero:
@@ -202,13 +191,13 @@ def _redistribute_slack(
             elif (mean - capacity) + (mean_error - capacity_error) > zero:
                 value = capacity
                 value_error = capacity_error
-            end = index_scratch[block_end + b]
+            end = block_end[b]
             for i in range(first, end):
-                scratch[fit + i] = value
-                scratch[fit_error + i] = value_error
+                fit[i] = value
+                fit_error[i] = value_error
             first = end
-        scratch[fit + n - 1] = capacity
-        scratch[fit_error + n - 1] = capacity_error
+        fit[n - 1] = capacity
+        fit_error[n - 1] = capacity_error
         previous = wp.float64(0.0)
         previous_error = wp.float64(0.0)
         result_total = wp.float64(0.0)
@@ -216,8 +205,8 @@ def _redistribute_slack(
         cast_budget = wp.float64(0.0)
         for i in range(n):
             v = wp.min(wp.float64(upper[offset + i]), zero)
-            fitted = scratch[fit + i]
-            fitted_error = scratch[fit_error + i]
+            fitted = fit[i]
+            fitted_error = fit_error[i]
             # Monotone gaps enforce x<=V exactly, without cancellation in x0+B*z.
             delta = fitted - previous
             delta_error = (-previous - delta) + fitted
@@ -228,7 +217,7 @@ def _redistribute_slack(
                 status[tendon] = -4
                 return
             projected = v - gap
-            scratch[result + i] = projected
+            result[i] = projected
             previous = fitted
             previous_error = fitted_error
             rounded = wp.float32(projected)
@@ -247,7 +236,7 @@ def _redistribute_slack(
     flow = wp.float64(0.0)
     flow_error = wp.float64(0.0)
     for i in range(n):
-        projected = scratch[result + i]
+        projected = result[i]
         if not unchanged:
             flow, flow_error = _two_sum(flow, flow_error, wp.float64(initial[offset + i]))
             flow, flow_error = _two_sum(flow, flow_error, -projected)
@@ -272,13 +261,12 @@ def _cached_face_tension(
     compliance: wp.array[float],
     cap_ratio: wp.array[float],
     faces: wp.array[int],
-    scratch: wp.array[wp.float64],
+    tension: wp.array[wp.float64],
     n: int,
     offset: int,
     edge_offset: int,
 ) -> bool:
-    """Write the tensions implied by the cached faces to scratch; return whether they exist."""
-    tension = TENDON_MATERIAL_SCRATCH_PER_SPAN * offset
+    """Write the tensions implied by the cached faces; return whether they exist."""
     zero = wp.float64(0.0)
     first = int(0)
     while first < n:
@@ -300,14 +288,14 @@ def _cached_face_tension(
                     weight = weight / k
                 else:
                     weight = weight * k
-            scratch[tension + i] = weight
+            tension[i] = weight
             weighted_compliance += wp.float64(compliance[offset + i]) * weight
             block_extension += wp.float64(initial[offset + i])
         if not (weighted_compliance > zero) or not (block_extension > zero):
             return False
         base = block_extension / weighted_compliance
         for i in range(first, last + 1):
-            scratch[tension + i] = scratch[tension + i] * base
+            tension[i] = tension[i] * base
         first = last + 1
     return True
 
@@ -317,78 +305,75 @@ def _recurrence_tension(
     initial: wp.array[float],
     compliance: wp.array[float],
     cap_ratio: wp.array[float],
-    scratch: wp.array[wp.float64],
+    tension: wp.array[wp.float64],
     n: int,
     offset: int,
     edge_offset: int,
 ):
-    """Write the cold-solve tensions to scratch; return whether they exist and the largest piece count."""
-    # Scratch: tension, minima, edge transfer [n each], then two lists of 2n pieces for each
-    # of the four piece fields. Each span adds at most two pieces to the first one.
-    tension = TENDON_MATERIAL_SCRATCH_PER_SPAN * offset
-    minima = tension + n
-    capacity = 2 * n
-    low = tension + 3 * n
-    high = low + 2 * capacity
-    aa = high + 2 * capacity
-    bb = aa + 2 * capacity
+    """Write the cold-solve tensions; return whether they exist and the largest piece count."""
+    # Two lists of at most 63 pieces each; every span swaps the list it reads with the one it writes.
+    capacity = 63
+    low = wp.empty(shape=126, dtype=wp.float64)
+    high = wp.empty(shape=126, dtype=wp.float64)
+    aa = wp.empty(shape=126, dtype=wp.float64)
+    bb = wp.empty(shape=126, dtype=wp.float64)
+    minima = wp.empty(shape=32, dtype=wp.float64)
 
     zero = wp.float64(0.0)
     one = wp.float64(1.0)
     current = int(0)
     count = int(1)
     maximum_count = int(1)
-    scratch[low] = zero
-    scratch[high] = _UNBOUNDED
-    scratch[aa] = wp.float64(compliance[offset])
-    scratch[bb] = wp.float64(initial[offset])
-    if scratch[bb] > zero:
-        scratch[minima] = scratch[bb] / scratch[aa]
+    low[0] = zero
+    high[0] = _UNBOUNDED
+    aa[0] = wp.float64(compliance[offset])
+    bb[0] = wp.float64(initial[offset])
+    if bb[0] > zero:
+        minima[0] = bb[0] / aa[0]
     else:
-        scratch[minima] = zero
+        minima[0] = zero
 
     for i in range(1, n):
         following = capacity - current
-        m = scratch[minima + i - 1]
+        m = minima[i - 1]
         k = wp.float64(cap_ratio[edge_offset + i - 1])
         c = wp.float64(compliance[offset + i])
         x = wp.float64(initial[offset + i])
         used = int(0)
         if m > zero:
             for j in range(count):
-                # Read a piece before writing one: both lists share the scratch array.
-                lo = scratch[low + current + j]
-                hi = scratch[high + current + j]
-                a_j = scratch[aa + current + j]
-                b_j = scratch[bb + current + j]
+                lo = low[current + j]
+                hi = high[current + j]
+                a_j = aa[current + j]
+                b_j = bb[current + j]
                 if lo < m:
-                    if used >= 63 or used >= capacity:
+                    if used >= capacity:
                         return False, maximum_count
-                    scratch[low + following + used] = lo / k
-                    scratch[high + following + used] = wp.min(hi, m) / k
-                    scratch[aa + following + used] = a_j * k + c
-                    scratch[bb + following + used] = b_j + x
+                    low[following + used] = lo / k
+                    high[following + used] = wp.min(hi, m) / k
+                    aa[following + used] = a_j * k + c
+                    bb[following + used] = b_j + x
                     used += 1
             if k > one:
-                if used >= 63 or used >= capacity:
+                if used >= capacity:
                     return False, maximum_count
-                scratch[low + following + used] = m / k
-                scratch[high + following + used] = m * k
-                scratch[aa + following + used] = c
-                scratch[bb + following + used] = x
+                low[following + used] = m / k
+                high[following + used] = m * k
+                aa[following + used] = c
+                bb[following + used] = x
                 used += 1
         for j in range(count):
-            lo = scratch[low + current + j]
-            hi = scratch[high + current + j]
-            a_j = scratch[aa + current + j]
-            b_j = scratch[bb + current + j]
+            lo = low[current + j]
+            hi = high[current + j]
+            a_j = aa[current + j]
+            b_j = bb[current + j]
             if hi > m:
-                if used >= 63 or used >= capacity:
+                if used >= capacity:
                     return False, maximum_count
-                scratch[low + following + used] = wp.max(lo, m) * k
-                scratch[high + following + used] = wp.min(hi * k, _UNBOUNDED)
-                scratch[aa + following + used] = a_j / k + c
-                scratch[bb + following + used] = b_j + x
+                low[following + used] = wp.max(lo, m) * k
+                high[following + used] = wp.min(hi * k, _UNBOUNDED)
+                aa[following + used] = a_j / k + c
+                bb[following + used] = b_j + x
                 used += 1
         if used == 0:
             return False, maximum_count
@@ -396,16 +381,16 @@ def _recurrence_tension(
         current = following
         maximum_count = wp.max(maximum_count, count)
         root = wp.float64(0.0)
-        if scratch[bb + current] > zero:
+        if bb[current] > zero:
             found = bool(False)
             for j in range(count):
-                a_j = scratch[aa + current + j]
-                b_j = scratch[bb + current + j]
+                a_j = aa[current + j]
+                b_j = bb[current + j]
                 if not (a_j > zero) or not wp.isfinite(a_j) or not wp.isfinite(b_j):
                     return False, maximum_count
                 if b_j > zero:
                     candidate = b_j / a_j
-                    if candidate >= scratch[low + current + j] and candidate <= scratch[high + current + j]:
+                    if candidate >= low[current + j] and candidate <= high[current + j]:
                         root = candidate
                         found = True
                         break
@@ -413,19 +398,19 @@ def _recurrence_tension(
             # accumulate roundoff independently. Prefer any exact interval match.
             if not found:
                 for j in range(count):
-                    lo = scratch[low + current + j]
-                    hi = scratch[high + current + j]
-                    if scratch[bb + current + j] <= zero or lo > hi:
+                    lo = low[current + j]
+                    hi = high[current + j]
+                    if bb[current + j] <= zero or lo > hi:
                         continue
-                    candidate = scratch[bb + current + j] / scratch[aa + current + j]
+                    candidate = bb[current + j] / aa[current + j]
                     endpoint = wp.float64(hi)
                     shared = bool(False)
                     if candidate < lo:
                         endpoint = lo
                         if j > 0:
-                            shared = scratch[high + current + j - 1] == lo
+                            shared = high[current + j - 1] == lo
                     elif j + 1 < count:
-                        shared = scratch[low + current + j + 1] == hi
+                        shared = low[current + j + 1] == hi
                     roundoff = wp.float64(i + 1) * _EPS * wp.min(candidate, endpoint)
                     if shared and wp.isfinite(candidate) and wp.abs(candidate - endpoint) <= roundoff:
                         root = endpoint
@@ -433,14 +418,14 @@ def _recurrence_tension(
                         break
             if not found:
                 return False, maximum_count
-        scratch[minima + i] = root
+        minima[i] = root
 
-    scratch[tension + n - 1] = scratch[minima + n - 1]
+    tension[n - 1] = minima[n - 1]
     for step in range(n - 1):
         i = n - 2 - step
         k = wp.float64(cap_ratio[edge_offset + i])
-        following_tension = scratch[tension + i + 1]
-        scratch[tension + i] = wp.max(following_tension / k, wp.min(following_tension * k, scratch[minima + i]))
+        following_tension = tension[i + 1]
+        tension[i] = wp.max(following_tension / k, wp.min(following_tension * k, minima[i]))
     return True, maximum_count
 
 
@@ -454,15 +439,14 @@ def _publish_if_valid(
     transfer: wp.array[wp.float64],
     faces: wp.array[int],
     cache_valid: wp.array[int],
-    scratch: wp.array[wp.float64],
+    tension: wp.array[wp.float64],
     n: int,
     tendon: int,
     offset: int,
     edge_offset: int,
 ) -> int:
-    """Publish the tensions in scratch and return 1, or leave the outputs unchanged and return the rejection code."""
-    tension = TENDON_MATERIAL_SCRATCH_PER_SPAN * offset
-    edge_transfer = tension + 2 * n
+    """Publish the tensions and return 1, or leave the outputs unchanged and return the rejection code."""
+    edge_transfer = wp.empty(shape=32, dtype=wp.float64)
 
     zero = wp.float64(0.0)
     one = wp.float64(1.0)
@@ -474,12 +458,12 @@ def _publish_if_valid(
     compensation = wp.float64(0.0)
     minimum_compliance = wp.float64(_HUGE)
     peak_tension = wp.float64(0.0)
-    left = scratch[tension]
+    left = tension[0]
     for i in range(n):
         c = wp.float64(compliance[offset + i])
         right = wp.float64(left)
         if i < n - 1:
-            right = scratch[tension + i + 1]
+            right = tension[i + 1]
         value = c * left
         if not wp.isfinite(value) or not (left > zero):
             return -4
@@ -495,7 +479,7 @@ def _publish_if_valid(
         compensation = (next_flow - flow) - residual
         flow = next_flow
         if i == n - 1:
-            scratch[edge_transfer + i] = zero
+            edge_transfer[i] = zero
         else:
             k = wp.float64(cap_ratio[edge_offset + i])
             tension_scale = wp.max(left, right)
@@ -519,16 +503,16 @@ def _publish_if_valid(
             if not valid:
                 return -4
             if sticking:
-                scratch[edge_transfer + i] = zero
+                edge_transfer[i] = zero
             else:
-                scratch[edge_transfer + i] = flow
+                edge_transfer[i] = flow
         left = right
     if wp.abs(flow) > force_relative_tolerance * wp.max(peak_tension, _TINY) * minimum_compliance:
         return -4
     for i in range(n):
         # Float32 storage must remain finite and respect the rest bound too.
         c = wp.float64(compliance[offset + i])
-        exact = c * scratch[tension + i]
+        exact = c * tension[i]
         rounded = wp.float32(exact)
         # Half the smallest float32 subnormal ties to zero; keep rejecting
         # a representable extension that was merely flushed to zero.
@@ -538,20 +522,19 @@ def _publish_if_valid(
             or (rounded == 0.0 and not rounds_to_zero)
             or rounded < 0.0
             or rounded > upper[offset + i]
-            or wp.abs(wp.float64(rounded) / c - scratch[tension + i])
-            > wp.float64(2.0e-7) * wp.max(scratch[tension + i], _TINY)
+            or wp.abs(wp.float64(rounded) / c - tension[i]) > wp.float64(2.0e-7) * wp.max(tension[i], _TINY)
         ):
             return -4
 
     for i in range(n):
-        output[offset + i] = wp.float32(wp.float64(compliance[offset + i]) * scratch[tension + i])
+        output[offset + i] = wp.float32(wp.float64(compliance[offset + i]) * tension[i])
         # Keep flux before rounding the damped extension: reconstructing it
         # from output can turn damping roundoff into permanent material drift.
-        transfer[offset + i] = scratch[edge_transfer + i]
+        transfer[offset + i] = edge_transfer[i]
     for i in range(n - 1):
         k = wp.float64(cap_ratio[edge_offset + i])
-        left = scratch[tension + i]
-        right = scratch[tension + i + 1]
+        left = tension[i]
+        right = tension[i + 1]
         tolerance = face_relative_roundoff * wp.max(left, right)
         if wp.abs(left - k * right) <= tolerance:
             faces[edge_offset + i] = 1
@@ -575,8 +558,6 @@ def solve_tendon_material_component(
     faces: wp.array[int],
     cache_valid: wp.array[int],
     piece_count: wp.array[int],
-    scratch: wp.array[wp.float64],
-    index_scratch: wp.array[int],
     n: int,
     allow_warm: int,
     tendon: int,
@@ -603,10 +584,6 @@ def solve_tendon_material_component(
         faces: Cached signed capstan faces, -1, 0, or 1.
         cache_valid: Whether the cached faces belong to the current component.
         piece_count: Number of derivative pieces visited by the cold solve.
-        scratch: Workspace with :data:`TENDON_MATERIAL_SCRATCH_PER_SPAN` entries
-            for each entry of ``initial``.
-        index_scratch: Workspace with :data:`TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN`
-            entries for each entry of ``initial``.
         n: Number of active spans, from 1 to 32.
         allow_warm: Whether to try a valid cached face set.
         tendon: Component index for status and cache metadata.
@@ -634,27 +611,27 @@ def solve_tendon_material_component(
     total += total_error
     if total <= wp.float64(0.0):
         _redistribute_slack(
-            initial, upper, output, transfer, status, faces, cache_valid, scratch, index_scratch,
-            n, tendon, offset, edge_offset, total,
+            initial, upper, output, transfer, status, faces, cache_valid, n, tendon, offset, edge_offset, total
         )  # fmt: skip
         return
 
     # One cached-face attempt, then one deterministic direct cold solve.
+    tension = wp.empty(shape=32, dtype=wp.float64)
     if allow_warm != 0 and cache_valid[tendon] != 0:
-        if _cached_face_tension(initial, compliance, cap_ratio, faces, scratch, n, offset, edge_offset):
+        if _cached_face_tension(initial, compliance, cap_ratio, faces, tension, n, offset, edge_offset):
             warm_status = _publish_if_valid(
-                initial, compliance, cap_ratio, upper, output, transfer, faces, cache_valid, scratch,
+                initial, compliance, cap_ratio, upper, output, transfer, faces, cache_valid, tension,
                 n, tendon, offset, edge_offset,
             )  # fmt: skip
             if warm_status == 1:
                 status[tendon] = 2
                 return
-    solved, pieces = _recurrence_tension(initial, compliance, cap_ratio, scratch, n, offset, edge_offset)
+    solved, pieces = _recurrence_tension(initial, compliance, cap_ratio, tension, n, offset, edge_offset)
     if not solved:
         status[tendon] = -4
         return
     piece_count[tendon] = pieces
     status[tendon] = _publish_if_valid(
-        initial, compliance, cap_ratio, upper, output, transfer, faces, cache_valid, scratch,
+        initial, compliance, cap_ratio, upper, output, transfer, faces, cache_valid, tension,
         n, tendon, offset, edge_offset,
     )  # fmt: skip

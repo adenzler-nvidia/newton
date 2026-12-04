@@ -10,12 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.tendon_material import (
-    TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN,
-    TENDON_MATERIAL_SCRATCH_PER_SPAN,
-    TendonMaterialStatus,
-    solve_tendon_material_component,
-)
+from newton._src.solvers.tendon_material import TendonMaterialStatus, solve_tendon_material_component
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -160,8 +155,6 @@ def solve_material_direct(
     faces: wp.array[int],
     cache_valid: wp.array[int],
     piece_count: wp.array[int],
-    scratch: wp.array[wp.float64],
-    index_scratch: wp.array[int],
     n: int,
     allow_warm: int,
 ):
@@ -176,8 +169,6 @@ def solve_material_direct(
         faces,
         cache_valid,
         piece_count,
-        scratch,
-        index_scratch,
         n,
         allow_warm,
         wp.tid(),
@@ -198,8 +189,6 @@ def solve_material_packed(
     faces: wp.array[int],
     cache_valid: wp.array[int],
     piece_count: wp.array[int],
-    scratch: wp.array[wp.float64],
-    index_scratch: wp.array[int],
     starts: wp.array[int],
     counts: wp.array[int],
 ):
@@ -215,20 +204,11 @@ def solve_material_packed(
         faces,
         cache_valid,
         piece_count,
-        scratch,
-        index_scratch,
         counts[component],
         1,
         starts[component],
         1,
         1,
-    )
-
-
-def _scratch(spans):
-    return (
-        wp.zeros(TENDON_MATERIAL_SCRATCH_PER_SPAN * spans.shape[0], dtype=wp.float64, device=spans.device),
-        wp.zeros(TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN * spans.shape[0], dtype=int, device=spans.device),
     )
 
 
@@ -253,7 +233,7 @@ def _solve(device, initial, compliance, caps, upper=None, faces=None, allow_warm
     wp.launch(
         solve_material_direct,
         dim=count,
-        inputs=[*arrays, output, transfer, status, cache, valid, pieces, *_scratch(output), n, int(allow_warm)],
+        inputs=[*arrays, output, transfer, status, cache, valid, pieces, n, int(allow_warm)],
         device=device,
     )
     return output.numpy().reshape(count, n), status.numpy(), cache.numpy().reshape(count, n - 1)
@@ -487,7 +467,7 @@ def test_slack_invalidates_cache_before_reactivation(test, device):
             wp.launch(
                 solve_material_direct,
                 dim=1,
-                inputs=[trial, c, k, upper, output, transfer, status, faces, valid, pieces, *_scratch(output), 3, 1],
+                inputs=[trial, c, k, upper, output, transfer, status, faces, valid, pieces, 3, 1],
                 device=device,
             )
             wp.copy(saved_codes, status, dest_offset=i, count=1)
@@ -608,7 +588,7 @@ def test_packed_components_do_not_overwrite_neighbors(test, device):
     pieces = wp.full(size, 74, dtype=int, device=device)
     starts = wp.array([1, 5], dtype=int, device=device)
     counts = wp.array([3, 2], dtype=int, device=device)
-    inputs = [*arrays, output, transfer, status, faces, valid, pieces, *_scratch(output), starts, counts]
+    inputs = [*arrays, output, transfer, status, faces, valid, pieces, starts, counts]
     for expected_status in (TendonMaterialStatus.COLD, TendonMaterialStatus.WARM):
         wp.launch(solve_material_packed, dim=2, inputs=inputs, device=device)
         actual = output.numpy()
@@ -652,7 +632,7 @@ def test_invalid_inputs_preserve_output_and_cache(test, device):
             wp.launch(
                 solve_material_direct,
                 dim=1,
-                inputs=[*arrays, output, transfer, status, faces, valid, pieces, *_scratch(output), 2, 1],
+                inputs=[*arrays, output, transfer, status, faces, valid, pieces, 2, 1],
                 device=device,
             )
             test.assertEqual(status.numpy()[0], TendonMaterialStatus.BAD_INPUT)
@@ -678,7 +658,7 @@ def test_unsupported_component_sizes_do_not_access_span_data(test, device):
     wp.launch(
         solve_material_packed,
         dim=2,
-        inputs=[*arrays, output, transfer, status, faces, valid, pieces, *_scratch(output), starts, counts],
+        inputs=[*arrays, output, transfer, status, faces, valid, pieces, starts, counts],
         device=device,
     )
     np.testing.assert_array_equal(status.numpy(), TendonMaterialStatus.BAD_INPUT)
@@ -718,7 +698,7 @@ def test_failed_solves_preserve_warm_cache(test, device):
             wp.launch(
                 solve_material_direct,
                 dim=1,
-                inputs=[*arrays, output, transfer, status, faces, valid, pieces, *_scratch(output), n, 1],
+                inputs=[*arrays, output, transfer, status, faces, valid, pieces, n, 1],
                 device=device,
             )
             test.assertEqual(status.numpy()[0], expected_status)

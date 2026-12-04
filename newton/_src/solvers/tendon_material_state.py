@@ -22,12 +22,7 @@ from .tendon_kernels import (
     tendon_damping_bounds,
     tendon_damping_tension,
 )
-from .tendon_material import (
-    TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN,
-    TENDON_MATERIAL_SCRATCH_PER_SPAN,
-    TendonMaterialStatus,
-    solve_tendon_material_component,
-)
+from .tendon_material import TendonMaterialStatus, solve_tendon_material_component
 
 
 @wp.struct
@@ -46,8 +41,6 @@ class _TendonMaterialWorkspace:
     faces: wp.array[int]
     valid: wp.array[int]
     pieces: wp.array[int]
-    scratch: wp.array[wp.float64]
-    index_scratch: wp.array[int]
     count: wp.array[int]
     ids: wp.array[int]
     edge_ids: wp.array[int]
@@ -92,12 +85,6 @@ def _create_tendon_material_workspace(model: Model) -> _TendonMaterialWorkspace:
     ):
         setattr(workspace, name, wp.zeros(model.tendon_segment_count, dtype=float, device=model.device))
     workspace.transfer = wp.zeros(model.tendon_segment_count, dtype=wp.float64, device=model.device)
-    workspace.scratch = wp.zeros(
-        TENDON_MATERIAL_SCRATCH_PER_SPAN * model.tendon_segment_count, dtype=wp.float64, device=model.device
-    )
-    workspace.index_scratch = wp.zeros(
-        TENDON_MATERIAL_INDEX_SCRATCH_PER_SPAN * model.tendon_segment_count, dtype=int, device=model.device
-    )
     for name in ("status", "faces", "valid", "pieces", "count", "next_guide", "incoming"):
         setattr(workspace, name, wp.zeros(model.tendon_segment_count, dtype=int, device=model.device))
     for name in ("ids", "edge_ids"):
@@ -115,6 +102,8 @@ def _reject_material(workspace: _TendonMaterialWorkspace, tendon: int, row: int,
 
 @wp.func
 def _project_component(workspace: _TendonMaterialWorkspace, tendon: int, row: int, count: int) -> bool:
+    # Native indexing assumes contiguous arrays. All buffers below are private 1-D
+    # allocations. Packing in segment order gives row + count <= segment_end.
     if workspace.count[row] != count:
         workspace.valid[row] = 0
     workspace.count[row] = count
@@ -129,8 +118,6 @@ def _project_component(workspace: _TendonMaterialWorkspace, tendon: int, row: in
         workspace.faces,
         workspace.valid,
         workspace.pieces,
-        workspace.scratch,
-        workspace.index_scratch,
         count,
         1,
         row,
