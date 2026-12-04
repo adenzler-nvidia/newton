@@ -356,13 +356,18 @@ def _recurrence_tension(
         used = int(0)
         if m > zero:
             for j in range(count):
-                if scratch[low + current + j] < m:
+                # Read a piece before writing one: both lists share the scratch array.
+                lo = scratch[low + current + j]
+                hi = scratch[high + current + j]
+                a_j = scratch[aa + current + j]
+                b_j = scratch[bb + current + j]
+                if lo < m:
                     if used >= 63 or used >= capacity:
                         return False, maximum_count
-                    scratch[low + following + used] = scratch[low + current + j] / k
-                    scratch[high + following + used] = wp.min(scratch[high + current + j], m) / k
-                    scratch[aa + following + used] = scratch[aa + current + j] * k + c
-                    scratch[bb + following + used] = scratch[bb + current + j] + x
+                    scratch[low + following + used] = lo / k
+                    scratch[high + following + used] = wp.min(hi, m) / k
+                    scratch[aa + following + used] = a_j * k + c
+                    scratch[bb + following + used] = b_j + x
                     used += 1
             if k > one:
                 if used >= 63 or used >= capacity:
@@ -373,13 +378,17 @@ def _recurrence_tension(
                 scratch[bb + following + used] = x
                 used += 1
         for j in range(count):
-            if scratch[high + current + j] > m:
+            lo = scratch[low + current + j]
+            hi = scratch[high + current + j]
+            a_j = scratch[aa + current + j]
+            b_j = scratch[bb + current + j]
+            if hi > m:
                 if used >= 63 or used >= capacity:
                     return False, maximum_count
-                scratch[low + following + used] = wp.max(scratch[low + current + j], m) * k
-                scratch[high + following + used] = wp.min(scratch[high + current + j] * k, _UNBOUNDED)
-                scratch[aa + following + used] = scratch[aa + current + j] / k + c
-                scratch[bb + following + used] = scratch[bb + current + j] + x
+                scratch[low + following + used] = wp.max(lo, m) * k
+                scratch[high + following + used] = wp.min(hi * k, _UNBOUNDED)
+                scratch[aa + following + used] = a_j / k + c
+                scratch[bb + following + used] = b_j + x
                 used += 1
         if used == 0:
             return False, maximum_count
@@ -465,9 +474,12 @@ def _publish_if_valid(
     compensation = wp.float64(0.0)
     minimum_compliance = wp.float64(_HUGE)
     peak_tension = wp.float64(0.0)
+    left = scratch[tension]
     for i in range(n):
         c = wp.float64(compliance[offset + i])
-        left = scratch[tension + i]
+        right = wp.float64(left)
+        if i < n - 1:
+            right = scratch[tension + i + 1]
         value = c * left
         if not wp.isfinite(value) or not (left > zero):
             return -4
@@ -485,8 +497,6 @@ def _publish_if_valid(
         if i == n - 1:
             scratch[edge_transfer + i] = zero
         else:
-            scratch[edge_transfer + i] = flow
-            right = scratch[tension + i + 1]
             k = wp.float64(cap_ratio[edge_offset + i])
             tension_scale = wp.max(left, right)
             force_tolerance = force_relative_tolerance * tension_scale
@@ -496,17 +506,23 @@ def _publish_if_valid(
             positive_gap = k * right - left
             negative_gap = k * left - right
             valid = bool(True)
+            sticking = bool(False)
             if positive_gap < -face_roundoff or negative_gap < -face_roundoff:
                 valid = False
             elif positive_gap > face_roundoff and negative_gap > face_roundoff:
                 valid = wp.abs(flow) <= flow_tolerance
-                scratch[edge_transfer + i] = zero
+                sticking = True
             elif positive_gap <= face_roundoff and negative_gap > face_roundoff:
                 valid = flow >= -flow_tolerance
             elif negative_gap <= face_roundoff and positive_gap > face_roundoff:
                 valid = flow <= flow_tolerance
             if not valid:
                 return -4
+            if sticking:
+                scratch[edge_transfer + i] = zero
+            else:
+                scratch[edge_transfer + i] = flow
+        left = right
     if wp.abs(flow) > force_relative_tolerance * wp.max(peak_tension, _TINY) * minimum_compliance:
         return -4
     for i in range(n):
