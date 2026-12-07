@@ -64,6 +64,9 @@ class TendonMaterialStatus(IntEnum):
     """Fallback sweeps did not satisfy the requested force tolerance."""
 
 
+# Kernels can allocate uninitialized arrays from Warp 1.20; older versions pay for a zero-fill.
+_scratch = wp.empty if tuple(int(part) for part in wp.config.version.split(".")[:2]) >= (1, 20) else wp.zeros
+
 _EPS = wp.float64(2.220446049250313e-16)
 _UNBOUNDED = wp.float64(1.0e30)
 _HUGE = wp.float64(1.0e300)
@@ -101,13 +104,13 @@ def _redistribute_slack(
     edge_offset: int,
     total: wp.float64,
 ):
-    result = wp.empty(shape=32, dtype=wp.float64)
-    fit = wp.empty(shape=32, dtype=wp.float64)
-    fit_error = wp.empty(shape=32, dtype=wp.float64)
-    block_sum = wp.empty(shape=32, dtype=wp.float64)
-    block_error = wp.empty(shape=32, dtype=wp.float64)
-    block_count = wp.empty(shape=32, dtype=int)
-    block_end = wp.empty(shape=32, dtype=int)
+    result = _scratch(shape=32, dtype=wp.float64)
+    fit = _scratch(shape=32, dtype=wp.float64)
+    fit_error = _scratch(shape=32, dtype=wp.float64)
+    block_sum = _scratch(shape=32, dtype=wp.float64)
+    block_error = _scratch(shape=32, dtype=wp.float64)
+    block_count = _scratch(shape=32, dtype=int)
+    block_end = _scratch(shape=32, dtype=int)
 
     zero = wp.float64(0.0)
     unchanged = bool(True)
@@ -313,11 +316,11 @@ def _recurrence_tension(
     """Write the cold-solve tensions; return whether they exist and the largest piece count."""
     # Two lists of at most 63 pieces each; every span swaps the list it reads with the one it writes.
     capacity = 63
-    low = wp.empty(shape=126, dtype=wp.float64)
-    high = wp.empty(shape=126, dtype=wp.float64)
-    aa = wp.empty(shape=126, dtype=wp.float64)
-    bb = wp.empty(shape=126, dtype=wp.float64)
-    minima = wp.empty(shape=32, dtype=wp.float64)
+    low = _scratch(shape=126, dtype=wp.float64)
+    high = _scratch(shape=126, dtype=wp.float64)
+    aa = _scratch(shape=126, dtype=wp.float64)
+    bb = _scratch(shape=126, dtype=wp.float64)
+    minima = _scratch(shape=32, dtype=wp.float64)
 
     zero = wp.float64(0.0)
     one = wp.float64(1.0)
@@ -446,7 +449,7 @@ def _publish_if_valid(
     edge_offset: int,
 ) -> int:
     """Publish the tensions and return 1, or leave the outputs unchanged and return the rejection code."""
-    edge_transfer = wp.empty(shape=32, dtype=wp.float64)
+    edge_transfer = _scratch(shape=32, dtype=wp.float64)
 
     zero = wp.float64(0.0)
     one = wp.float64(1.0)
@@ -616,7 +619,7 @@ def solve_tendon_material_component(
         return
 
     # One cached-face attempt, then one deterministic direct cold solve.
-    tension = wp.empty(shape=32, dtype=wp.float64)
+    tension = _scratch(shape=32, dtype=wp.float64)
     if allow_warm != 0 and cache_valid[tendon] != 0:
         if _cached_face_tension(initial, compliance, cap_ratio, faces, tension, n, offset, edge_offset):
             warm_status = _publish_if_valid(
