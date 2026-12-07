@@ -19,7 +19,7 @@ import warp as wp
 
 from ...core.types import vec5
 from ...exceptions import NewtonWarning
-from .constants import MJ_MINVAL
+from .constants import FLOAT64_EPS
 
 # Derived MjModel constants that mj_setConst recomputes and Newton's kernels read back.
 _SET_CONST_FIELDS = (
@@ -368,6 +368,12 @@ class MuJoCoCPUBackend:
         self.batch.forward()
         self.batch.get_data(0, self._data)
 
+    def forward_position(self) -> None:
+        """Recompute the position-dependent data of every world from its current model and state."""
+        self._recording(recordable=False)
+        self.batch.forward(stage=self._mujoco.mjtStage.mjSTAGE_POS)
+        self.batch.get_data(0, self._data)
+
     def _show_first_state(self) -> None:
         """Show the first world's state in the solver's ``mj_data``."""
         integration = self._mujoco.mjtState.mjSTATE_INTEGRATION
@@ -583,7 +589,7 @@ class MuJoCoCPUBackend:
                     moment[0, d.moment_colind[adr : adr + nnz]] = d.actuator_moment[adr : adr + nnz]
                     mujoco.mj_solveM(m, d, inv_mass_moment, moment)
                     inv_weight += float(moment[0] @ inv_mass_moment[0]) / len(outputs)
-                inertia = 1.0 / inv_weight if inv_weight > MJ_MINVAL else 0.0
+                inertia = 1.0 / inv_weight if inv_weight > FLOAT64_EPS else 0.0
                 biasprm[world, actuator, 2] = (
                     -ratio[actuator] * 2.0 * np.sqrt(m.actuator_gainprm[actuator, 0] * inertia)
                 )
