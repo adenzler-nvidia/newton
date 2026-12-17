@@ -145,39 +145,6 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[:, :pinned, 2], 0.02, atol=5.0e-3)
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
 
-    def test_cloth_rests_on_ground_with_default_gap(self):
-        """A cloth rests on a default ground plane, or the solver warns where MuJoCo Warp sinks it by the gap."""
-        import mujoco_warp
-
-        builder = newton.ModelBuilder()
-        builder.add_cloth_grid(
-            pos=wp.vec3(0.0, 0.0, 0.1),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            dim_x=2,
-            dim_y=2,
-            cell_x=0.1,
-            cell_y=0.1,
-            mass=0.01,
-            tri_ke=1.0e3,
-            tri_ka=1.0e3,
-            particle_radius=0.02,
-        )
-        builder.add_ground_plane()
-        model = builder.finalize()
-
-        if tuple(int(v) for v in mujoco_warp.__version__.split(".")[:3]) <= (4, 0, 1):
-            with self.assertWarnsRegex(newton.NewtonWarning, "sink into planes"):
-                SolverMuJoCo(model)
-            return
-        solver = SolverMuJoCo(model)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        for _ in range(150):
-            solver.step(state_0, state_1, control, None, 2.0e-3)
-            state_0, state_1 = state_1, state_0
-        np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
-
     def test_particle_forces_accelerate_flex_particles(self):
         """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
         for use_mujoco_cpu in (False, True):
@@ -221,6 +188,30 @@ class TestMuJoCoFlex(unittest.TestCase):
         # Equal gravity, and a global world without dynamic flex particles, stay supported.
         SolverMuJoCo(make_model((0.0, 0.0, -2.0)), use_mujoco_cpu=True)
         SolverMuJoCo(make_model((0.0, 0.0, -5.0), pinned=True), use_mujoco_cpu=True)
+
+    def test_particle_forces_stop_with_their_state_on_cpu_backend(self):
+        """Stop applying a particle force once the state no longer carries one."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        # A rigid body gives the control joint forces, whose kernel does not write the particle DOFs.
+        builder.add_body(
+            mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01), xform=wp.transform((0.0, 2.0, 0.0), wp.quat_identity())
+        )
+        _add_rope(builder, 0.0)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+
+        state_0, state_1 = model.state(), model.state()
+        state_0.particle_f.assign(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32))
+        dt = 1.0e-3
+        control = model.control()
+        solver.step(state_0, state_1, control, None, dt)
+        pushed = state_1.particle_qd.numpy().copy()
+        self.assertAlmostEqual(float(pushed[2, 2]), dt / 0.01, places=6)
+        state_1.particle_f = None
+        solver.step(state_1, state_0, control, None, dt)
+        self.assertAlmostEqual(
+            float(state_0.particle_qd.numpy().sum(axis=0)[2]), float(pushed.sum(axis=0)[2]), places=6
+        )
 
     def test_authored_flexes_keep_settings_in_each_world(self):
         """Authored flexes keep their settings per world, and the remaining elements are grouped automatically."""

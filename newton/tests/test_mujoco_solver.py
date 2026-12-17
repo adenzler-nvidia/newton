@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
+import gc
 import inspect
 import itertools
 import math
@@ -9,6 +11,7 @@ import tempfile
 import time
 import unittest
 import warnings
+import weakref
 import xml.etree.ElementTree as ET
 from copy import copy, deepcopy
 from enum import IntFlag
@@ -27,6 +30,7 @@ from newton._src.solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_UNS
 from newton._src.solvers.mujoco.constants import (
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
+    MJ_MINMU,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
@@ -45,6 +49,7 @@ from newton._src.solvers.mujoco.kernels import (
     quat_rotate_normalized,
     update_body_inertia_kernel,
 )
+from newton._src.solvers.mujoco.solver_mujoco import _MJW_BATCHED_MODEL_FIELDS
 from newton._src.solvers.mujoco.utils import MJC_OBJ_BODY, MjcEqualityTargetKind
 from newton.examples import get_asset
 from newton.solvers import SolverMuJoCo, mujoco
@@ -2997,8 +3002,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
 
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
-                # Native MuJoCo supports only single-world models.
-                worlds = 1 if use_mujoco_cpu else 2
+                worlds = 2
                 model = build(worlds)
                 initial_flags = model.body_flags.numpy().copy()
                 roots = 2 * np.arange(worlds)
@@ -3022,7 +3026,8 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 angles = rates * 99 * dt
                 np.testing.assert_allclose(state_0.joint_q.numpy()[roots], angles, atol=1.0e-5)
                 if use_mujoco_cpu:
-                    mocap_pos, mocap_quat = solver.mj_data.mocap_pos[None], solver.mj_data.mocap_quat[None]
+                    mocap_pos = solver._cpu.batch.bind("mocap_pos")
+                    mocap_quat = solver._cpu.batch.bind("mocap_quat")
                 else:
                     mocap_pos, mocap_quat = solver.mjw_data.mocap_pos.numpy(), solver.mjw_data.mocap_quat.numpy()
                 for world in range(worlds):
@@ -3057,6 +3062,302 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         model.body_inertia.assign(body_inertia)
         with self.assertRaisesRegex(ValueError, "some worlds but not in others"):
             SolverMuJoCo(model, disable_contacts=True)
+
+    @staticmethod
+    def _kinematic_platform_builder(platform_density=1000.0):
+        """A dynamic box resting on a kinematic platform."""
+        builder = newton.ModelBuilder()
+        platform = builder.add_body(is_kinematic=True, label="platform")
+        cfg = newton.ModelBuilder.ShapeConfig(density=platform_density)
+        builder.add_shape_box(platform, hx=1.0, hy=1.0, hz=0.05, cfg=cfg)
+        box = builder.add_body(xform=wp.transform((0.3, 0.0, 0.15), wp.quat_identity()), label="box")
+        builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+        return builder, platform, box
+
+    def test_mocap_mode_exports_kinematic_roots_without_dofs(self):
+        """With kinematic_root_mode="mocap", a root that only contacts couple to dynamic bodies has no DOFs."""
+        builder, platform, _ = self._kinematic_platform_builder()
+        model = builder.finalize()
+        # The contact source does not change the export.
+        for contacts in ({}, {"use_mujoco_cpu": True}, {"use_mujoco_contacts": False}):
+            with self.subTest(contacts=contacts):
+                options = {"kinematic_switchable_roots": False, **contacts}
+                weld = SolverMuJoCo(model, **options)
+                self.assertEqual((weld.mj_model.nv, weld.mj_model.neq, weld.mj_model.nmocap), (12, 1, 0))
+                solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
+                self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
+        with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
+            SolverMuJoCo(model, kinematic_root_mode="armature")
+
+        flags = model.body_flags.numpy()
+        flags[platform] = int(BodyFlags.DYNAMIC)
+        model.body_flags.assign(flags)
+        with self.assertRaisesRegex(ValueError, "kinematic_root_mode='mocap'"):
+            solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
+
+        # Joints, constraints and tendons need the root's velocity inside MuJoCo, so these roots keep the weld.
+        inertia = wp.mat33(np.eye(3))
+
+        def jointed_child():
+            builder = newton.ModelBuilder()
+            root = builder.add_link(mass=1.0, inertia=inertia, is_kinematic=True)
+            arm = builder.add_link(mass=1.0, inertia=inertia)
+            joints = [builder.add_joint_free(root), builder.add_joint_revolute(root, arm, axis=newton.Axis.Y)]
+            builder.add_articulation(joints)
+            return builder
+
+        def loop_joint():
+            builder, platform, box = self._kinematic_platform_builder()
+            builder.add_joint_ball(platform, box)
+            return builder
+
+        def body_equality():
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            platform = builder.add_body(mass=1.0, inertia=inertia, is_kinematic=True)
+            box = builder.add_body(mass=1.0, inertia=inertia)
+            _add_equality_constraint(builder, SolverMuJoCo.EqType.CONNECT, body1=platform, body2=box)
+            return builder
+
+        def two_hinges():
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            joints = []
+            for is_kinematic in (True, False):
+                body = builder.add_link(mass=1.0, inertia=inertia, is_kinematic=is_kinematic)
+                joints.append(builder.add_joint_revolute(-1, body, axis=newton.Axis.Z))
+            builder.add_articulation(joints)
+            return builder, joints
+
+        def joint_equality():
+            builder, joints = two_hinges()
+            polycoef = [0.0, 1.0, 0.0, 0.0, 0.0]
+            _add_equality_constraint(
+                builder, SolverMuJoCo.EqType.JOINT, joint1=joints[1], joint2=joints[0], polycoef=polycoef
+            )
+            return builder
+
+        def mimic():
+            builder, joints = two_hinges()
+            builder.set_joint_mimic(joints[1], joints[0])
+            return builder
+
+        def two_mjcf_hinges(element, root_joint=""):
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            builder.add_mjcf(
+                f"""
+                <mujoco>
+                  <worldbody>
+                    <body name="root">
+                      <joint name="root" type="hinge" axis="0 0 1" {root_joint}/>
+                      <geom type="box" size="0.1 0.1 0.1"/>
+                      <site name="root" pos="0.2 0 0"/>
+                    </body>
+                    <body name="arm" pos="1 0 0">
+                      <joint name="arm" type="hinge" axis="0 0 1"/>
+                      <geom type="box" size="0.1 0.1 0.1"/>
+                      <site name="arm" pos="-0.2 0 0"/>
+                    </body>
+                  </worldbody>
+                  {element}
+                </mujoco>
+                """
+            )
+            builder.body_flags[0] = int(BodyFlags.KINEMATIC)
+            return builder
+
+        def fixed_tendon():
+            joints = '<joint joint="root" coef="1"/><joint joint="arm" coef="-1"/>'
+            return two_mjcf_hinges(f"<tendon><fixed>{joints}</fixed></tendon>")
+
+        def spatial_tendon():
+            return two_mjcf_hinges('<tendon><spatial><site site="root"/><site site="arm"/></spatial></tendon>')
+
+        def relative_site_actuator():
+            return two_mjcf_hinges('<actuator><motor site="arm" refsite="root" gear="1 0 0 0 0 0"/></actuator>')
+
+        def springdamper():
+            return two_mjcf_hinges("", root_joint='springdamper="0.2 1.5"')
+
+        couplings = (
+            jointed_child,
+            loop_joint,
+            body_equality,
+            joint_equality,
+            mimic,
+            fixed_tendon,
+            spatial_tendon,
+            relative_site_actuator,
+            springdamper,
+        )
+        for build in couplings:
+            with self.subTest(coupling=build.__name__):
+                # Fresh models: a solver consumes an imported springdamper.
+                weld = SolverMuJoCo(build().finalize(), disable_contacts=True)
+                solver = SolverMuJoCo(build().finalize(), disable_contacts=True, kinematic_root_mode="mocap")
+                self.assertEqual(solver.mj_model.nmocap, 0)
+                # The mode leaves the export of such a model alone.
+                for name in ("nv", "neq", "ntendon", "nu"):
+                    self.assertEqual(getattr(solver.mj_model, name), getattr(weld.mj_model, name))
+
+        # MuJoCo's model structure is shared by all worlds, so a root dynamic in one of them keeps its DOFs.
+        template, platform, _ = self._kinematic_platform_builder()
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        flags = model.body_flags.numpy()
+        flags[platform] = int(BodyFlags.DYNAMIC)
+        model.body_flags.assign(flags)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, kinematic_root_mode="mocap")
+        self.assertEqual(solver.mj_model.nmocap, 0)
+
+    def test_mocap_mode_contact_friction_sees_root_velocity(self):
+        """Contacts against a mocap root follow its motion along the surface as against a welded root."""
+        dt = 0.002
+        # Platform velocity (linear, angular): "carry" slides and spins under a box; "twist" spins under a
+        # ball that only torsional friction can turn.
+        motions = {"carry": ((0.5, 0.2, 0.0), (0.0, 0.0, 1.0)), "twist": ((0.0, 0.0, 0.0), (0.0, 0.0, 3.0))}
+
+        def run(motion, mode, cone="pyramidal", contacts="newton", root="free", platform_density=1000.0, substeps=1):
+            builder = newton.ModelBuilder()
+            cfg = newton.ModelBuilder.ShapeConfig(density=platform_density)
+            if motion == "twist":
+                cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+                cfg.mu_torsional = 0.05
+            # "offset": the plate, and so the root's center of mass, is off the root's origin and turned.
+            # "hinge": the root turns about a joint off its origin. "carried": a body fixed to the root
+            # holds the plate.
+            offset = wp.transform((0.2, -0.1, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.7))
+            platform = plate_body = builder.add_link(is_kinematic=True)
+            if root == "hinge":
+                child_xform = wp.transform((0.3, 0.1, 0.0), wp.quat_identity())
+                joints = [builder.add_joint_revolute(-1, platform, axis=newton.Axis.Z, child_xform=child_xform)]
+            else:
+                joints = [builder.add_joint_free(platform)]
+            if root == "carried":
+                plate_body = builder.add_link()
+                joints.append(builder.add_joint_fixed(platform, plate_body, parent_xform=offset))
+            builder.add_articulation(joints)
+            plate_xform = offset if root == "offset" else wp.transform_identity()
+            builder.add_shape_box(plate_body, xform=plate_xform, hx=1.0, hy=0.8, hz=0.05, cfg=cfg)
+            cfg = cfg.copy()
+            cfg.density = 1000.0
+            start = np.array((0.0, 0.0, 0.15) if motion == "twist" else (0.3, 0.0, 0.15))
+            body = builder.add_body(xform=wp.transform(start, wp.quat_identity()))
+            if motion == "twist":
+                builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+            else:
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+            model = builder.finalize()
+            solver = SolverMuJoCo(
+                model,
+                use_mujoco_cpu=contacts == "native",
+                use_mujoco_contacts=contacts != "newton",
+                cone=cone,
+                kinematic_root_mode=mode,
+            )
+            pipeline = newton.CollisionPipeline(model) if contacts == "newton" else None
+            newton_contacts = pipeline.contacts() if pipeline else None
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            linear, angular = (np.array(v) for v in motions[motion])
+            com = model.body_com.numpy()[platform]
+            if root == "hinge":
+                # The hinge at the world origin only turns the platform.
+                linear, com = np.zeros(3), np.zeros(3)
+            # The body starts with the platform's velocity, which only friction that sees it preserves.
+            qd = state_0.joint_qd.numpy()
+            qd[-6:] = (*(linear + np.cross(angular, start - com)), *angular)
+            state_0.joint_qd.assign(qd)
+            for i in range(50):
+                t = i * dt
+                q = state_0.joint_q.numpy()
+                qd = state_0.joint_qd.numpy()
+                angle = angular[2] * t
+                if root == "hinge":
+                    q[0] = angle
+                    qd[0] = angular[2]
+                else:
+                    # A free joint holds the origin's pose and the velocity of the center of mass.
+                    c, s = np.cos(angle), np.sin(angle)
+                    q[:3] = com + linear * t - (c * com[0] - s * com[1], s * com[0] + c * com[1], com[2])
+                    q[3:7] = (0.0, 0.0, np.sin(0.5 * angle), np.cos(0.5 * angle))
+                    qd[:6] = (*linear, *angular)
+                state_0.joint_q.assign(q)
+                state_0.joint_qd.assign(qd)
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                # Later substeps reuse the contacts of the first.
+                if pipeline and i % substeps == 0:
+                    pipeline.collide(state_0, newton_contacts)
+                solver.step(state_0, state_1, control, newton_contacts, dt)
+                state_0, state_1 = state_1, state_0
+            return state_0.body_q.numpy()[body].copy(), state_0.body_qd.numpy()[body].copy()
+
+        cases = [
+            *({"motion": m, "cone": c} for m, c in itertools.product(motions, ("pyramidal", "elliptic"))),
+            *({"motion": "carry", "root": r} for r in ("offset", "hinge")),
+            {"motion": "twist", "contacts": "mujoco"},
+            *({"motion": "carry", "contacts": "mujoco", "root": r} for r in ("offset", "carried")),
+            {"motion": "carry", "contacts": "native", "root": "carried"},
+        ]
+        mocap = {}
+        for case in cases:
+            with self.subTest(**case):
+                weld_q, weld_qd = run(mode="weld", **case)
+                mocap_q, mocap_qd = mocap[tuple(case.values())] = run(mode="mocap", **case)
+                # Friction against a platform without velocity would have stopped the body.
+                self.assertGreater(np.linalg.norm(weld_qd), 0.4)
+                np.testing.assert_allclose(mocap_qd, weld_qd, atol=1.0e-3)
+                np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-4)
+
+        with self.subTest("the root's mass does not matter"):
+            massless_q, massless_qd = run("carry", "mocap", platform_density=0.0)
+            mocap_q, mocap_qd = mocap["carry", "pyramidal"]
+            np.testing.assert_allclose(massless_qd, mocap_qd, atol=1.0e-5)
+            np.testing.assert_allclose(massless_q, mocap_q, atol=1.0e-5)
+
+        with self.subTest("substeps between collision passes"):
+            weld_q, weld_qd = run("carry", "weld", substeps=4)
+            mocap_q, mocap_qd = run("carry", "mocap", substeps=4)
+            np.testing.assert_allclose(mocap_qd, weld_qd, atol=1.0e-3)
+            np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-4)
+
+    def test_mocap_mode_native_contacts_see_root_velocity_in_each_world(self):
+        """A mocap root that starts to move after the model constants were recomputed carries its contacts along."""
+        dt = 0.002
+        template = newton.ModelBuilder()
+        platform = template.add_link(is_kinematic=True)
+        template.add_articulation([template.add_joint_free(platform)])
+        template.add_shape_box(platform, hx=1.0, hy=0.8, hz=0.05)
+        body = template.add_body(xform=wp.transform((0.3, 0.0, 0.15), wp.quat_identity()))
+        template.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_root_mode="mocap")
+        # MuJoCo recomputes its constants here, while every platform is at rest.
+        solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        linear = np.array((0.5, 0.2, 0.0))
+        # Only the second world's platform moves; its body starts with the platform's velocity.
+        qd = state_0.joint_qd.numpy().reshape(2, 12)
+        qd[1, 6:9] = linear
+        state_0.joint_qd.assign(qd.reshape(-1))
+        for i in range(50):
+            q = state_0.joint_q.numpy().reshape(2, 14)
+            qd = state_0.joint_qd.numpy().reshape(2, 12)
+            q[1, :3] = linear * i * dt
+            qd[1, :3] = linear
+            state_0.joint_q.assign(q.reshape(-1))
+            state_0.joint_qd.assign(qd.reshape(-1))
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            solver.step(state_0, state_1, control, None, dt)
+            state_0, state_1 = state_1, state_0
+        body_qd = state_0.body_qd.numpy().reshape(2, 2, 6)[:, 1, :3]
+        np.testing.assert_allclose(body_qd[0], 0.0, atol=1.0e-3)
+        # Friction against a platform without velocity would have stopped the body.
+        np.testing.assert_allclose(body_qd[1], linear, atol=2.0e-2)
 
     def test_kinematic_root_with_massive_fixed_descendant_is_welded(self):
         """A massless root takes the mass of bodies welded to it, so it stays switchable to dynamic."""
@@ -3407,14 +3708,14 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
 
 class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
     def test_body_excludes_ignore_bodies_without_collision_shapes(self):
-        class ModelStub:
-            def __init__(self):
-                self.body_shapes = {0: [0, 1], 1: [], 2: [2], 3: [3], 4: [4]}
-
-            def shape_collision_filter_mask(self, pairs):
-                return np.array([tuple(pair) in {(0, 2), (1, 2), (0, 3)} for pair in pairs], dtype=bool)
-
-        model = ModelStub()
+        # Body 0 owns shapes 0 and 1, body 1 has none, bodies 2-4 own shapes 2-4; shape 4 does not collide.
+        builder = newton.ModelBuilder()
+        bodies = [builder.add_body() for _ in range(5)]
+        for body in (0, 0, 2, 3, 4):
+            builder.add_shape_sphere(bodies[body], radius=0.1)
+        for shape_a, shape_b in ((0, 2), (1, 2), (0, 3)):
+            builder.add_shape_collision_filter_pair(shape_a, shape_b)
+        model = builder.finalize(device="cpu")
         colliding_shapes = np.array([0, 1, 2, 3])
         expected = [(0, 2)]
         for bodies in ([0, 2, 3], [0, 1, 2, 3, 4]):
@@ -3689,9 +3990,9 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 )
                 self.assertEqual(actual, expected, f"MuJoCo pair {(shape_a, shape_b)}")
 
-    @requires(*MUJOCO_MODULES)
-    def test_falls_back_when_exact_masks_exceed_32_bits(self):
-        """Fall back for a graph that provably needs 33 mask bits."""
+    @staticmethod
+    def _build_33_group_fallback_scene(world_shape_group: int | None = None) -> newton.ModelBuilder:
+        """Build 66 free spheres in groups 1..33, a graph that needs 33 mask bits."""
         builder = newton.ModelBuilder()
         for index, group in enumerate(np.repeat(np.arange(1, 34), 2)):
             body = builder.add_link(label=f"body_{index}")
@@ -3699,11 +4000,49 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             builder.add_articulation([joint])
             cfg = newton.ModelBuilder.ShapeConfig(collision_group=int(group))
             builder.add_shape_sphere(body, radius=0.1, cfg=cfg, label=f"shape_{index}")
+        if world_shape_group is not None:
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=world_shape_group)
+            builder.add_shape_sphere(-1, radius=0.1, cfg=cfg, label="world_shape")
+        return builder
 
+    def _assert_mujoco_pairs_follow_collision_groups(self, model: newton.Model, solver: SolverMuJoCo):
+        """Check every shape pair against MuJoCo masks and body excludes."""
+        mj_model = solver.mj_model
+        geom_of_shape = {
+            int(shape): geom for geom, shape in enumerate(solver.mjc_geom_to_newton_shape.numpy()[0]) if shape >= 0
+        }
+        groups = model.shape_collision_group.numpy()
+        shape_body = model.shape_body.numpy()
+        contype = mj_model.geom_contype.astype(np.int64) & 0xFFFFFFFF
+        conaffinity = mj_model.geom_conaffinity.astype(np.int64) & 0xFFFFFFFF
+        excluded = {int(signature) for signature in mj_model.exclude_signature}
+        for shape_a, shape_b in itertools.combinations(range(model.shape_count), 2):
+            if shape_body[shape_a] == shape_body[shape_b]:
+                continue
+            geom_a, geom_b = geom_of_shape[shape_a], geom_of_shape[shape_b]
+            body_a, body_b = sorted((int(mj_model.geom_bodyid[geom_a]), int(mj_model.geom_bodyid[geom_b])))
+            actual = bool(
+                ((contype[geom_a] & conaffinity[geom_b]) or (contype[geom_b] & conaffinity[geom_a]))
+                and ((body_a << 16) + body_b) not in excluded
+            )
+            self.assertEqual(actual, bool(groups[shape_a] == groups[shape_b]), f"MuJoCo pair {(shape_a, shape_b)}")
+
+    @requires(*MUJOCO_MODULES)
+    def test_falls_back_when_exact_masks_exceed_32_bits(self):
+        """Fall back for a graph that provably needs 33 mask bits and keep its groups apart."""
+        model = self._build_33_group_fallback_scene().finalize(device="cpu")
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message=r"The selected Newton collision graph.*")
-            solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_contacts=True)
+            solver = SolverMuJoCo(model, use_mujoco_contacts=True)
         self.assertEqual(solver.mj_model.ngeom, 66)
+        self._assert_mujoco_pairs_follow_collision_groups(model, solver)
+
+    @requires(*MUJOCO_MODULES)
+    def test_fallback_masks_keep_world_shapes_in_their_group(self):
+        """Exclude world-owned shapes from bodies in other positive groups on the color fallback."""
+        model = self._build_33_group_fallback_scene(world_shape_group=1).finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        self._assert_mujoco_pairs_follow_collision_groups(model, solver)
 
     @requires(*MUJOCO_MODULES)
     def test_large_graph_keeps_collision_groups_exact(self):
@@ -5494,11 +5833,64 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         model = builder.finalize()
         newton.CollisionPipeline(model)
 
-        baseline_solver = SolverMuJoCo(model, use_mujoco_contacts=True)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False)
 
+        from mujoco_warp._src.io import _default_njmax
+
+        # One sphere per world needs fewer rows than MuJoCo Warp's default, so the
+        # global contact capacity of all 64 worlds must not leak into njmax.
         self.assertGreaterEqual(solver.mjw_data.naconmax, model.rigid_contact_max)
-        self.assertEqual(solver.mjw_data.njmax, baseline_solver.mjw_data.njmax)
+        self.assertEqual(solver.mjw_data.njmax, _default_njmax(solver.mj_model, solver.mj_data))
+
+    def test_mujoco_contact_constraints_follow_nconmax(self):
+        """Size default constraint rows from nconmax when MuJoCo finds the contacts."""
+        builder = newton.ModelBuilder()
+        for box_index in range(5):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.4 * box_index, 0.0, 0.04), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03)
+        builder.add_ground_plane()
+        model = builder.finalize()
+
+        # Condim 3 with a pyramidal cone gives 4 rows per contact.
+        for nconmax in (None, 96):
+            with self.subTest(nconmax=nconmax):
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, nconmax=nconmax)
+                self.assertGreaterEqual(solver.mjw_data.njmax, solver.mjw_data.naconmax * 4)
+
+        # Boxes that start in contact must not count their initial contact rows
+        # twice: nefc already holds them, so only the non-contact rows are added.
+        resting = newton.ModelBuilder()
+        for box_index in range(5):
+            body = resting.add_body(xform=wp.transform(wp.vec3(0.4 * box_index, 0.0, 0.0295), wp.quat_identity()))
+            resting.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03)
+        resting.add_ground_plane()
+        resting_model = resting.finalize()
+        solver = SolverMuJoCo(resting_model, use_mujoco_contacts=True, nconmax=96)
+        self.assertGreater(solver.mj_data.ncon, 0)
+        from mujoco_warp._src.io import _default_njmax
+
+        non_contact_rows = solver.mj_data.ne + solver.mj_data.nf + solver.mj_data.nl
+        self.assertEqual(
+            solver.mjw_data.njmax,
+            max(_default_njmax(solver.mj_model, solver.mj_data), non_contact_rows + 96 * 4),
+        )
+
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, nconmax=96, njmax=300)
+        self.assertEqual(solver.mjw_data.njmax, 300)
+
+        # Five resting boxes make 20 contacts and 80 rows, more than MuJoCo Warp's
+        # default of 64 rows for this scene.
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        # Each step clears the overflow flag, so collect it after every step.
+        overflow = 0
+        for _ in range(60):
+            solver.step(state_0, state_1, control, None, 0.002)
+            state_0, state_1 = state_1, state_0
+            overflow |= int(solver.mjw_data.overflow.numpy()[0])
+
+        self.assertEqual(overflow, 0)
+        self.assertGreater(int(np.max(solver.mjw_data.nefc.numpy())), 64)
 
     def test_sphere_rolls_without_slip_with_newton_contacts(self):
         radius = 0.1
@@ -6282,19 +6674,23 @@ class TestImmovableContactFiltering(unittest.TestCase):
         return builder.finalize(), body
 
     def _get_nacon(self, model):
-        """Run collision + one solver step and return the MuJoCo contact count."""
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=200, nconmax=200)
+        """Run collision + one solver step and return the MuJoCo contact count, which no root mode changes."""
+        counts = []
+        for mode in ("weld", "mocap"):
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=200, nconmax=200, kinematic_root_mode=mode)
 
-        state_in = model.state()
-        state_out = model.state()
-        control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
-        contacts = collision_pipeline.contacts()
+            state_in = model.state()
+            state_out = model.state()
+            control = model.control()
+            collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
+            contacts = collision_pipeline.contacts()
 
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
-        collision_pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
-        return int(solver.mjw_data.nacon.numpy()[0])
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+            collision_pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+            counts.append(int(solver.mjw_data.nacon.numpy()[0]))
+        self.assertEqual(counts[0], counts[1])
+        return counts[0]
 
     def test_kinematic_on_ground_contacts_filtered(self):
         """Contacts between a kinematic body and the static ground plane must be filtered."""
@@ -6488,7 +6884,7 @@ class TestImmovableContactFiltering(unittest.TestCase):
         state_in = model.state()
         state_out = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
 
@@ -7415,7 +7811,7 @@ class TestMuJoCoConversion(unittest.TestCase):
         self.assertEqual(solver.mjw_data.nworld, 2)
 
     def test_separate_worlds_deprecated(self):
-        """Warn on an explicit separate_worlds, keep its legacy behavior, and reject multi-world CPU models."""
+        """Warn on an explicit separate_worlds."""
         template_builder = newton.ModelBuilder()
         body = template_builder.add_link(mass=1.0, com=wp.vec3(0.0, 0.0, 0.0), inertia=wp.mat33(np.eye(3)))
         template_builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
@@ -7433,20 +7829,10 @@ class TestMuJoCoConversion(unittest.TestCase):
         with self.assertWarnsRegex(NewtonDeprecationWarning, "separate_worlds is deprecated"):
             SolverMuJoCo(template_builder.finalize(), separate_worlds=False)
 
-        with self.assertRaisesRegex(ValueError, "supports only single-world models"):
-            SolverMuJoCo(model, use_mujoco_cpu=True)
-
-        # An explicit True still steps only the first world on the native CPU backend.
+        # The native CPU backend steps every world, as without an explicit True.
         with self.assertWarnsRegex(NewtonDeprecationWarning, "separate_worlds is deprecated"):
-            solver = SolverMuJoCo(model, separate_worlds=True, use_mujoco_cpu=True, nconmax=64)
-        self.assertEqual(solver.get_max_contact_count(), 64)
-        state_in, state_out = model.state(), model.state()
-        state_in.joint_qd.fill_(1.0)
-        state_out.joint_q.assign(np.array([0.0, 0.25], dtype=np.float32))
-        solver.step(state_in, state_out, model.control(), None, 0.01)
-        joint_q = state_out.joint_q.numpy()
-        self.assertGreater(joint_q[0], 0.0)
-        self.assertEqual(joint_q[1], 0.25)
+            solver = SolverMuJoCo(model, separate_worlds=True, use_mujoco_cpu=True)
+        self.assertEqual(solver._cpu.nworld, 2)
 
     def test_joint_transform_composition(self):
         """
@@ -8261,7 +8647,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
             cfg = newton.ModelBuilder.ShapeConfig(friction_mode=friction_mode, mu_torsional=0.02)
             builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, cone="elliptic")
         geoms = np.argsort(solver.mjc_geom_to_newton_shape.numpy()[0])
         np.testing.assert_array_equal(solver.mjw_model.geom_condim.numpy()[geoms], [3, 6, 6])
         np.testing.assert_allclose(solver.mjw_model.geom_friction.numpy()[0, geoms, 1], [0.03, 1.0e-5, 0.02])
@@ -8269,6 +8655,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
         # Runtime coefficient updates keep the torsional coefficient out
         model.shape_material_mu_torsional.fill_(0.04)
+        model.shape_material_mu_rolling.assign([0.0, 0.001, 0.0])
         solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
         np.testing.assert_allclose(solver.mjw_model.geom_friction.numpy()[0, geoms, 1], [0.04, 1.0e-5, 0.04])
 
@@ -8279,13 +8666,11 @@ class TestMuJoCoAttributes(unittest.TestCase):
         pipeline.collide(state, contacts)
         solver._convert_contacts_to_mjwarp(model, state, contacts)
         self.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), 2)
-        torsional = {}
-        for geom, friction in zip(
-            solver.mjw_data.contact.geom.numpy()[:2], solver.mjw_data.contact.friction.numpy()[:2], strict=True
-        ):
-            torsional[int(geom.max())] = friction[2]
-        self.assertAlmostEqual(torsional[int(geoms[1])], 1.0e-5, places=8)
-        self.assertAlmostEqual(torsional[int(geoms[2])], 0.04, places=6)
+        contact = solver.mjw_data.contact
+        by_geom = {int(geom.max()): i for i, geom in enumerate(contact.geom.numpy()[:2])}
+        sphere_contacts = [by_geom[int(geom)] for geom in geoms[1:]]
+        np.testing.assert_array_equal(contact.dim.numpy()[sphere_contacts], [6, 4])
+        np.testing.assert_allclose(contact.friction.numpy()[sphere_contacts, 2], [MJ_MINMU, 0.04])
 
         # The deprecated condim copy reads 6 and leaves the mode of unedited shapes
         with self.assertWarns(NewtonDeprecationWarning):
@@ -8412,8 +8797,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.add_usd(stage)
         model = builder.finalize()
-        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-            solver = SolverMuJoCo(model)
+        solver = SolverMuJoCo(model)
         np.testing.assert_array_equal(
             model.shape_material_friction_mode.numpy(), [newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING]
         )
@@ -8616,14 +9000,14 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
         # joint_q=0 should map to qpos=ref (pi/2)
         state = model.state()
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         qpos = solver.mjw_data.qpos.numpy()
         np.testing.assert_allclose(qpos[0, 0], np.pi / 2, atol=1e-5, err_msg="joint_q=0 should map to qpos=ref")
 
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
 
         # Use _update_newton_state to get body transforms from MuJoCo
-        solver._update_newton_state(model, state, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state, state_prev=state)
 
         # Compare Newton's body_q (now from MuJoCo) with MuJoCo's xpos/xquat
         newton_body_q = state.body_q.numpy()
@@ -9161,6 +9545,8 @@ class TestMuJoCoOptions(unittest.TestCase):
             solver.step(state_in, state_out, None, None, 1.0e-3, observables=observables)
             results[disable_sensors] = [getattr(observables, observable_flag).numpy()]
             self.assertTrue(solver.mjw_model.opt.run_rne_postconstraint)
+            solver.step(state_out, state_in, None, None, 1.0e-3)
+            self.assertFalse(solver.mjw_model.opt.run_rne_postconstraint)
 
         for result, reference in zip(results[True], results[False], strict=True):
             self.assertGreater(np.linalg.norm(reference), 0.1)
@@ -9225,6 +9611,7 @@ class TestMuJoCoOptions(unittest.TestCase):
                 solver.ObservableKind.BODY_QDD,
                 solver.ObservableKind.BODY_PARENT_F,
                 solver.ObservableKind.CONTACT_F,
+                solver.ObservableKind.SOLVER_ITERATIONS,
             },
         )
         self.assertIsNotNone(observables.body_qdd)
@@ -9235,14 +9622,9 @@ class TestMuJoCoOptions(unittest.TestCase):
         solver.step(model.state(), model.state(), model.control(), contacts, 0.01, observables=observables)
         np.testing.assert_allclose(observables.qfrc_actuator.numpy(), solver.mj_data.qfrc_actuator, atol=1e-6)
 
-        # Discrete stepping works, but its native integrator has no Python binding
-        # for inserting body exports before integration.
+        # Every native integrator exports body observables from its forward solve.
         solver = SolverMuJoCo(model, use_mujoco_cpu=True, integrator=int(solver._mujoco.mjtIntegrator.mjINT_DISCRETE))
-        self.assertEqual(solver.supported_observables, qfrc_kinds | {solver.ObservableKind.CONTACT_F})
-        for kind in (solver.ObservableKind.BODY_QDD, solver.ObservableKind.BODY_PARENT_F):
-            with self.subTest(integrator="discrete", kind=kind):
-                with self.assertRaisesRegex(ValueError, "does not support"):
-                    solver.observables({kind})
+        self.assertEqual(solver.supported_observables, observables.kinds)
         observables = solver.observables(solver.supported_observables, contacts=contacts)
         state_out = model.state()
         control = model.control()
@@ -9271,9 +9653,10 @@ class TestMuJoCoOptions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "use_mujoco_cpu=True requires use_mujoco_contacts=True"):
             SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=False, disable_contacts=False)
 
-        model = self._create_multiworld_model(world_count=1)
+        model = self._create_multiworld_model(world_count=2)
         solver = SolverMuJoCo(model, use_mujoco_cpu=True, nconmax=64)
-        self.assertEqual(solver.get_max_contact_count(), 64)
+        self.assertEqual(solver.mjw_data.naconmax, 128)
+        self.assertEqual(solver.get_max_contact_count(), 128)
 
     def test_qfrc_constraint_load_observables(self):
         """Friction-loss forces are split out of the constraint forces of a horizontal arm.
@@ -9300,6 +9683,7 @@ class TestMuJoCoOptions(unittest.TestCase):
             SolverMuJoCo.ObservableKind.QFRC_BIAS,
             SolverMuJoCo.ObservableKind.QFRC_CONSTRAINT,
             SolverMuJoCo.ObservableKind.QFRC_FRICTIONLOSS,
+            SolverMuJoCo.ObservableKind.SOLVER_ITERATIONS,
         }
 
         for use_mujoco_cpu in (False, True):
@@ -9307,9 +9691,18 @@ class TestMuJoCoOptions(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                 observables = solver.observables(kinds)
                 state_0, state_1, control = model.state(), model.state(), model.control()
+                island_max_differs = 0
                 for _ in range(240):
                     solver.step(state_0, state_1, control, None, 1.0 / 240.0, observables=observables)
                     state_0, state_1 = state_1, state_0
+                    if use_mujoco_cpu:
+                        # The C backend reports the largest per-island count, not the first island's.
+                        data = solver.mj_data
+                        counts = data.solver_niter[: max(1, int(data.nisland))]
+                        self.assertEqual(int(observables.solver_iterations.numpy()[-1]), int(counts.max()))
+                        island_max_differs += int(counts.max() != counts[0])
+                if use_mujoco_cpu:
+                    self.assertGreater(island_max_differs, 0, "some step should have a larger count than island 0")
 
                 bias = observables.qfrc_bias.numpy()
                 constraint = observables.qfrc_constraint.numpy()
@@ -9328,6 +9721,18 @@ class TestMuJoCoOptions(unittest.TestCase):
                 np.testing.assert_allclose((constraint - frictionloss)[:2], 0.0, atol=1e-4)
                 self.assertEqual(frictionloss[2], 0.0)
                 np.testing.assert_allclose(constraint[2], -gravity_torque, rtol=1e-2)
+
+                # The model has no worlds, so its single MuJoCo world reports in the global (last) entry.
+                iterations = observables.solver_iterations.numpy()
+                self.assertEqual(iterations.shape, (model.world_count + 1,))
+                if use_mujoco_cpu:
+                    data = solver.mj_data
+                    expected = int(data.solver_niter[: max(1, int(data.nisland))].max())
+                else:
+                    expected = int(solver.mjw_data.solver_niter.numpy()[0])
+                self.assertGreater(expected, 0)
+                self.assertEqual(int(iterations[-1]), expected)
+                self.assertEqual(int(iterations[0]), 0)
 
     def _create_body_observable_builder(self):
         """Build a moving chain with nonzero velocity-dependent acceleration."""
@@ -9390,11 +9795,11 @@ class TestMuJoCoOptions(unittest.TestCase):
                     model, use_mujoco_cpu=True, disable_contacts=True, disable_sensors=True, integrator=integrator
                 )
                 mujoco = solver._mujoco
-                data = deepcopy(solver.mj_data)
                 state_in, state_out, reference_out = model.state(), model.state(), model.state()
                 control = model.control()
-                solver._apply_mjc_control(model, state_in, control, data)
-                solver._update_mjc_data(data, model, state_in)
+                solver._apply_mjc_control(model, state_in, control)
+                solver._update_mjc_data(model, state_in)
+                data = deepcopy(solver.mj_data)
                 solver.mj_model.opt.timestep = 0.005
                 mujoco.mj_forward(solver.mj_model, data)
                 mujoco.mj_rnePostConstraint(solver.mj_model, data)
@@ -9459,8 +9864,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
             SolverMuJoCo(model, disable_contacts=True)
 
     @requires(*MUJOCO_MODULES)
-    def test_orphan_world_fixed_body_is_exported_static(self):
-        """A world-fixed body outside an articulation remains a static MuJoCo body."""
+    def test_articulated_world_fixed_body_is_exported_as_mocap(self):
+        """A world-fixed root wrapped in an articulation converts as a mocap body."""
         builder = newton.ModelBuilder()
         body_xform = wp.transform(wp.vec3(1.0, 2.0, 3.0), wp.quat_identity())
         body = builder.add_link(xform=body_xform, mass=0.0, label="world_link")
@@ -9470,38 +9875,32 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
             parent_xform=body_xform,
             label="world_link_fixed_joint",
         )
-
-        self.assertEqual(builder.articulation_count, 0)
-        self.assertEqual(builder.joint_articulation[joint], -1)
+        builder.add_articulation([joint])
 
         model = builder.finalize()
-        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-            solver = SolverMuJoCo(model, disable_contacts=True)
+        solver = SolverMuJoCo(model, disable_contacts=True)
 
-        self.assertEqual(model.articulation_count, 0)
+        self.assertEqual(model.articulation_count, 1)
         self.assertEqual(solver.mj_model.nbody, 2)
         self.assertEqual(solver.mj_model.njnt, 0)
         self.assertEqual(solver.mj_model.nq, 0)
         self.assertEqual(solver.mj_model.nv, 0)
-        self.assertEqual(solver.mj_model.nmocap, 0)
+        self.assertEqual(solver.mj_model.nmocap, 1)
         self.assertEqual(int(solver.mj_model.body_parentid[1]), 0)
-        self.assertEqual(int(solver.mj_model.body_mocapid[1]), -1)
+        self.assertEqual(int(solver.mj_model.body_mocapid[1]), 0)
         self.assertEqual(int(solver.mj_model.body_jntnum[1]), 0)
         np.testing.assert_allclose(solver.mj_model.body_pos[1], [1.0, 2.0, 3.0], atol=1e-7)
 
     @requires(*MUJOCO_MODULES)
-    def test_orphan_world_fixed_kinematic_body_is_exported_as_mocap(self):
-        """A kinematic world-fixed orphan preserves MuJoCo mocap semantics."""
+    def test_articulated_world_fixed_kinematic_body_is_exported_as_mocap(self):
+        """A kinematic world-fixed root in an articulation preserves MuJoCo mocap semantics."""
         builder = newton.ModelBuilder()
         body = builder.add_link(is_kinematic=True, mass=0.0, label="mocap_link")
         joint = builder.add_joint_fixed(parent=-1, child=body, label="mocap_link_fixed_joint")
-
-        self.assertEqual(builder.articulation_count, 0)
-        self.assertEqual(builder.joint_articulation[joint], -1)
+        builder.add_articulation([joint])
 
         model = builder.finalize()
-        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-            solver = SolverMuJoCo(model, disable_contacts=True)
+        solver = SolverMuJoCo(model, disable_contacts=True)
 
         self.assertEqual(solver.mj_model.nbody, 2)
         self.assertEqual(solver.mj_model.njnt, 0)
@@ -9509,8 +9908,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         self.assertEqual(int(solver.mj_model.body_mocapid[1]), 0)
 
     @requires(*MUJOCO_MODULES)
-    def test_orphan_world_dynamic_joint_types_are_exported(self):
-        """Standalone world joints retain their MuJoCo coordinates and DOFs."""
+    def test_articulated_world_dynamic_joint_types_are_exported(self):
+        """Articulated world roots retain their MuJoCo coordinates and DOFs."""
         cases = {
             "revolute": (1, 1, 1),
             "prismatic": (1, 1, 1),
@@ -9535,13 +9934,12 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                         linear_axes=[axis],
                         angular_axes=[axis],
                     )
+                builder.add_articulation([joint])
 
-                self.assertEqual(builder.joint_articulation[joint], -1)
                 model = builder.finalize()
-                with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-                    solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
+                solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
 
-                self.assertEqual(model.articulation_count, 0)
+                self.assertEqual(model.articulation_count, 1)
                 self.assertEqual(solver.mj_model.nbody, 2)
                 self.assertEqual(solver.mj_model.njnt, expected_njnt)
                 self.assertEqual(solver.mj_model.nq, expected_nq)
@@ -9549,20 +9947,21 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 self.assertEqual(solver.mj_model.neq, 0)
 
     @requires(*MUJOCO_MODULES)
-    def test_orphan_world_joints_support_separate_worlds(self):
-        """Standalone roots retain body mappings when worlds are replicated."""
+    def test_articulated_world_roots_support_separate_worlds(self):
+        """Articulated world roots retain body mappings when worlds are replicated."""
         template = newton.ModelBuilder()
         static_body = template.add_link(mass=0.0, label="static_body")
-        template.add_joint_fixed(parent=-1, child=static_body, label="static_root")
+        static_root = template.add_joint_fixed(parent=-1, child=static_body, label="static_root")
+        template.add_articulation([static_root])
         dynamic_body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="dynamic_body")
-        template.add_joint_revolute(parent=-1, child=dynamic_body, label="dynamic_root")
+        dynamic_root = template.add_joint_revolute(parent=-1, child=dynamic_body, label="dynamic_root")
+        template.add_articulation([dynamic_root])
 
         world_count = 3
         builder = newton.ModelBuilder()
         builder.replicate(template, world_count)
         model = builder.finalize()
-        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-            solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
+        solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
 
         self.assertEqual(model.world_count, world_count)
         self.assertEqual(solver.mj_model.nbody, 3)
@@ -9571,22 +9970,21 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         np.testing.assert_array_equal(solver.mjc_body_to_newton.numpy(), expected_mapping)
 
     @requires(*MUJOCO_MODULES)
-    def test_orphan_world_fixed_body_can_participate_in_loop_joint(self):
-        """A standalone static body remains available to loop constraints."""
+    def test_articulated_world_fixed_body_can_participate_in_loop_joint(self):
+        """An articulated world-fixed body remains available to loop constraints."""
         builder = newton.ModelBuilder()
         static_body = builder.add_link(mass=0.0, label="static_body")
         static_root = builder.add_joint_fixed(parent=-1, child=static_body, label="static_root")
+        builder.add_articulation([static_root])
         dynamic_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="dynamic_body")
         dynamic_root = builder.add_joint_free(dynamic_body, label="dynamic_root")
         builder.add_articulation([dynamic_root])
         loop_joint = builder.add_joint_fixed(parent=static_body, child=dynamic_body, label="weld")
 
-        self.assertEqual(builder.joint_articulation[static_root], -1)
         self.assertEqual(builder.joint_articulation[loop_joint], -1)
 
         model = builder.finalize()
-        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
-            solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
+        solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
 
         self.assertEqual(solver.mj_model.nbody, 3)
         self.assertEqual(solver.mj_model.njnt, 1)
@@ -10017,9 +10415,9 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         assert not np.allclose(body_q_before[b_free, 3:7], [0, 0, 0, 1], atol=0.1)
 
         # Round-trip: Newton → MuJoCo → Newton
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
-        solver._update_newton_state(model, state, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state, state_prev=state)
 
         body_q_after = state.body_q.numpy()
 
@@ -10115,9 +10513,9 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         assert not np.allclose(body_q_before[b_free, 3:7], [0, 0, 0, 1], atol=0.1)
 
         # Round-trip: Newton → MuJoCo → Newton
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
-        solver._update_newton_state(model, state, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state, state_prev=state)
 
         body_q_after = state.body_q.numpy()
 
@@ -10157,6 +10555,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         builder.add_articulation([ball_j])
         model = builder.finalize()
         solver = SolverMuJoCo(model)
+        native = SolverMuJoCo(model, use_mujoco_cpu=True)
 
         q_start = int(model.joint_q_start.numpy()[ball_j])
         qd_start = int(model.joint_qd_start.numpy()[ball_j])
@@ -10180,19 +10579,19 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 # body_qd convention: (v_com_world, omega_world).
                 w_world_newton = state.body_qd.numpy()[child][3:6].copy()
 
-                solver._update_mjc_data(solver.mj_data, model, state)
-                mujoco.mj_forward(solver.mj_model, solver.mj_data)
-                mj_pos = np.array(solver.mj_data.xpos[mj_body_id], dtype=np.float64)
-                mj_quat_wxyz = np.array(solver.mj_data.xquat[mj_body_id], dtype=np.float64)
+                native._update_mjc_data(model, state)
+                mujoco.mj_forward(native.mj_model, native.mj_data)
+                mj_pos = np.array(native.mj_data.xpos[mj_body_id], dtype=np.float64)
+                mj_quat_wxyz = np.array(native.mj_data.xquat[mj_body_id], dtype=np.float64)
                 bq_mj = np.concatenate([mj_pos, [mj_quat_wxyz[1], mj_quat_wxyz[2], mj_quat_wxyz[3], mj_quat_wxyz[0]]])
                 vel = np.zeros(6, dtype=np.float64)
-                mujoco.mj_objectVelocity(solver.mj_model, solver.mj_data, mujoco.mjtObj.mjOBJ_BODY, mj_body_id, vel, 0)
+                mujoco.mj_objectVelocity(native.mj_model, native.mj_data, mujoco.mjtObj.mjOBJ_BODY, mj_body_id, vel, 0)
                 # mj_objectVelocity with flg_local=0 returns [angular(3), linear(3)] in world.
                 w_world_mj = vel[:3]
 
-                solver._update_mjc_data(solver.mjw_data, model, state)
+                solver._update_mjc_data(model, state)
                 solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
-                solver._update_newton_state(model, state, solver.mjw_data, state_prev=state)
+                solver._update_newton_state(model, state, state_prev=state)
                 bq_mjw = state.body_q.numpy()[child]
 
                 self.assertLess(
@@ -10239,6 +10638,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         builder.add_articulation([ball_j])
         model = builder.finalize()
         solver = SolverMuJoCo(model)
+        native = SolverMuJoCo(model, use_mujoco_cpu=True)
 
         q_start = int(model.joint_q_start.numpy()[ball_j])
         qd_start = int(model.joint_qd_start.numpy()[ball_j])
@@ -10262,10 +10662,10 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 solver.step(state_in, state_out, control, None, dt)
                 omega_world_newton = state_out.body_qd.numpy()[child][3:6]
 
-                solver._update_mjc_data(solver.mj_data, model, state_out)
-                mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                native._update_mjc_data(model, state_out)
+                mujoco.mj_forward(native.mj_model, native.mj_data)
                 vel = np.zeros(6, dtype=np.float64)
-                mujoco.mj_objectVelocity(solver.mj_model, solver.mj_data, mujoco.mjtObj.mjOBJ_BODY, mj_body_id, vel, 0)
+                mujoco.mj_objectVelocity(native.mj_model, native.mj_data, mujoco.mjtObj.mjOBJ_BODY, mj_body_id, vel, 0)
                 omega_world_mj = vel[:3]
 
                 expected = np.array([tau[0] * dt, tau[1] * dt, tau[2] * dt])
@@ -10280,7 +10680,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_ball_joint_actuator_readback_rotated_child_anchor(self):
-        """convert_qfrc_from_mj_kernel BALL maps mj_data.qfrc_actuator to Newton's qfrc_actuator observable in Newton's anchor frame for varying joint_q under non-identity child_xform rotation."""
+        """convert_qfrc_from_mj_kernel BALL maps MuJoCo's qfrc_actuator to Newton's anchor frame for varying joint_q under non-identity child_xform rotation."""
         child_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.pi / 6.0)
         rx90 = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.pi / 2.0)
         ry45 = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.pi / 4.0)
@@ -10334,12 +10734,12 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 q_np[q_start : q_start + 4] = [r[0], r[1], r[2], r[3]]
                 wp.copy(state.joint_q, wp.array(q_np, dtype=wp.float32))
 
-                solver._update_mjc_data(solver.mj_data, model, state)
-                qfrc_np = np.array(solver.mj_data.qfrc_actuator, dtype=np.float32).copy()
-                qfrc_np[qd_start : qd_start + 3] = [tau_mj[0], tau_mj[1], tau_mj[2]]
-                solver.mj_data.qfrc_actuator[:] = qfrc_np
+                solver._update_mjc_data(model, state)
+                qfrc_np = solver.mjw_data.qfrc_actuator.numpy()
+                qfrc_np[0, qd_start : qd_start + 3] = [tau_mj[0], tau_mj[1], tau_mj[2]]
+                solver.mjw_data.qfrc_actuator.assign(qfrc_np)
 
-                solver._update_newton_state(model, state, solver.mj_data, state_prev=state, observables=observables)
+                solver._update_newton_state(model, state, state_prev=state, observables=observables)
 
                 # Expected: tau_newton = R(c^{-1} * q_mj) * tau_mj, where q_mj = c * r * c^{-1}.
                 r_np = np.array([r[0], r[1], r[2], r[3]], dtype=np.float64)
@@ -10389,6 +10789,103 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     model = make_model(1, mode)
                     model.joint_effort_limit.zero_()
                     SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_runtime_update(self):
+        """Verify ball-joint actuator force ranges follow joint_effort_limit after notify_model_changed()."""
+        dt = 0.002
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                # The ball DOFs start at DOF 1 in every world, with distinct limits per axis and world.
+                template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                base = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                slide = template.add_joint_prismatic(-1, base, axis=(1.0, 0.0, 0.0))
+                tip = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                ball = template.add_joint_ball(base, tip, actuator_mode=newton.JointTargetMode.VELOCITY)
+                template.add_articulation([slide, ball])
+                world_count = 1 if use_mujoco_cpu else 2
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.replicate(template, world_count)
+                model = builder.finalize()
+                model.joint_target_kd.fill_(10.0)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+
+                def check(model, solver, world_count, use_mujoco_cpu, limits):
+                    limits = np.array(limits[:world_count], dtype=np.float32)
+                    model.joint_effort_limit.assign(np.hstack([np.full((world_count, 1), 1.0e6), limits]).ravel())
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                    if use_mujoco_cpu:
+                        forcerange = solver.mj_model.actuator_forcerange[None]
+                    else:
+                        forcerange = solver.mjw_model.actuator_forcerange.numpy().reshape(world_count, -1, 2)
+                    np.testing.assert_allclose(forcerange[..., 1], limits, rtol=1.0e-6)
+                    np.testing.assert_allclose(forcerange[..., 0], -limits, rtol=1.0e-6)
+                    state_in, state_out = model.state(), model.state()
+                    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                    control = model.control()
+                    control.joint_target_qd.fill_(1.0)
+                    solver.step(state_in, state_out, control, None, dt)
+                    qd = state_out.joint_qd.numpy().reshape(world_count, 4)[:, 1:]
+                    np.testing.assert_allclose(qd, limits * dt, rtol=1.0e-3, atol=1.0e-8)
+
+                check(model, solver, world_count, use_mujoco_cpu, [[1.0, 2.0, 3.0], [4.0, 0.5, 2.0]])
+                check(model, solver, world_count, use_mujoco_cpu, [[2.0, 1.0, 0.5], [1.0, 3.0, 5.0]])
+                # A zero limit clamps the torque to [0, 0] instead of keeping the previous range.
+                check(model, solver, world_count, use_mujoco_cpu, [[0.0, 1.0, 0.0], [3.0, 0.0, 0.0]])
+                check(model, solver, world_count, use_mujoco_cpu, [[1.0, 0.0, 2.0], [0.0, 2.0, 1.0]])
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_keeps_authored_force_range(self):
+        """Verify authored MJCF force ranges, and actuators MuJoCo does not force-limit, keep their range."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <body name="a"><joint name="a" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+                <body name="b"><joint name="b" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+            </worldbody>
+            <actuator>
+                <position joint="a" kp="10" forcerange="-2 2"/>
+                <velocity joint="a" kv="1"/>
+                <position joint="b" kp="10"/>
+                <velocity joint="b" kv="1" forcelimited="false"/>
+            </actuator>
+        </mujoco>"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+        model.joint_effort_limit.fill_(5.0)
+        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        # Each ball axis has a position then a velocity actuator. Only a's velocity and b's position
+        # actuators follow the new limit; b's velocity actuator keeps the default 1e6 limit.
+        expected = [[-2.0, 2.0], [-5.0, 5.0]] * 3 + [[-5.0, 5.0], [-1.0e6, 1.0e6]] * 3
+        np.testing.assert_allclose(solver.mjw_model.actuator_forcerange.numpy()[0], expected)
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_follows_authored_force_range_per_world(self):
+        """Verify each world keeps its own authored ball force range and follows the effort limit otherwise."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <body name="a"><joint name="a" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+            </worldbody>
+            <actuator>
+                <position joint="a" kp="10" {forcerange}/>
+            </actuator>
+        </mujoco>"""
+        for authored_world in (0, 1):
+            with self.subTest(authored_world=authored_world):
+                builder = newton.ModelBuilder()
+                for world in range(2):
+                    builder.begin_world()
+                    builder.add_mjcf(mjcf.format(forcerange='forcerange="-2 2"' if world == authored_world else ""))
+                    builder.end_world()
+                model = builder.finalize()
+                solver = SolverMuJoCo(model, disable_contacts=True)
+                model.joint_effort_limit.fill_(5.0)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                forcerange = solver.mjw_model.actuator_forcerange.numpy()
+                # The authoring world keeps [-2, 2]; the other world follows the effort limit.
+                np.testing.assert_allclose(forcerange[authored_world], [[-2.0, 2.0]] * 3)
+                np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]] * 3)
 
 
 class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
@@ -10478,9 +10975,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "attachment_particle_body_damping",
             "attachment_particle_body_enabled",
             "tendon_guide_mu",
-            "tendon_segment_compliance",
-            "tendon_segment_damping",
-            "tendon_segment_rest_length",
+            "tendon_compliance",
+            "tendon_damping",
+            "tendon_segment_material_length",
         }
     )
 
@@ -11102,6 +11599,52 @@ class TestMuJoCoSolverPairProperties(unittest.TestCase):
         solver = SolverMuJoCo(model)
 
         self.assertEqual(solver.mj_model.npair, 1, "Global pair should be exported to MuJoCo spec")
+
+    @requires(*MUJOCO_MODULES)
+    def test_pair_properties_follow_compiled_pair_order(self):
+        """Assign pair properties by geoms, since MuJoCo orders compiled pairs by their bodies."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <geom name="floor" type="plane" size="5 5 0.1"/>
+                <body name="first" pos="0 0 0.1"><freejoint/><geom name="first_geom" type="sphere" size="0.1"/></body>
+                <body name="second" pos="1 0 0.1"><freejoint/><geom name="second_geom" type="sphere" size="0.1"/></body>
+            </worldbody>
+            <contact>
+                <pair geom1="floor" geom2="second_geom" friction="0.9 0.9 0.01 0.0001 0.0001"/>
+                <pair geom1="floor" geom2="first_geom" friction="0.2 0.2 0.01 0.0001 0.0001"/>
+                <pair geom1="floor" geom2="second_geom" friction="0.5 0.5 0.01 0.0001 0.0001"/>
+            </contact>
+        </mujoco>"""
+        template = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(template)
+        template.add_mjcf(mjcf)
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.replicate(template, 2)
+        for use_mujoco_cpu, interleave in itertools.product((False, True), repeat=2):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu, interleave=interleave):
+                model = builder.finalize()
+                if interleave:
+                    # The rows of a world need not be contiguous.
+                    for name, values in vars(model.mujoco).items():
+                        if name.startswith("pair_"):
+                            values.assign(values.numpy()[[0, 3, 1, 4, 2, 5]])
+                # World 1 doubles the friction of its pairs at runtime.
+                friction = model.mujoco.pair_friction.numpy()
+                friction[model.mujoco.pair_world.numpy() == 1, 0] *= 2.0
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                names = [solver.mj_model.geom(geom).name for geom in range(solver.mj_model.ngeom)]
+                second = next(geom for geom, name in enumerate(names) if "second_geom" in name)
+                # The two pairs of the second geom keep their authored order.
+                expected = np.full(3, 0.2)
+                expected[solver.mj_model.pair_geom2 == second] = (0.9, 0.5)
+                np.testing.assert_allclose(solver.mj_model.pair_friction[:, 0], expected)
+                model.mujoco.pair_friction.assign(friction)
+                solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                expected = expected * np.array([[1.0], [2.0]])
+                np.testing.assert_allclose(solver.mjw_model.pair_friction.numpy()[..., 0], expected, rtol=1.0e-6)
+                if use_mujoco_cpu:
+                    np.testing.assert_allclose(solver._cpu.model_field("pair_friction")[..., 0], expected, rtol=1.0e-6)
 
     @requires("pxr.Usd")
     def test_joint_dof_label_resolution_all_joint_types(self):
@@ -11850,7 +12393,7 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
         original_q = state.joint_q.numpy().copy()
         original_q[slide_start] = 0.3
         state.joint_q.assign(original_q)
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         qpos = solver.mjw_data.qpos.numpy()
         with self.subTest(direction="Newton to MuJoCo"):
             np.testing.assert_allclose(qpos[0, hinge_mj_start], np.pi / 2, atol=1e-5)
@@ -11860,7 +12403,7 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
         solver.mjw_data.qpos.assign(qpos)
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
         state_out = model.state()
-        solver._update_newton_state(model, state_out, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state_out, state_prev=state)
         actual_q = state_out.joint_q.numpy()
         with self.subTest(direction="MuJoCo to Newton"):
             np.testing.assert_allclose(actual_q[hinge_start], 0.1, atol=1e-5)
@@ -11929,7 +12472,7 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
 
         state = model.state()
         state.joint_q.assign(np.array(joint_xform))
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
 
         qpos = solver.mjw_data.qpos.numpy()[0]
         expected_world = np.array(world_xform)
@@ -11950,7 +12493,7 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
 
         state_out = model.state()
-        solver._update_newton_state(model, state_out, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state_out, state_prev=state)
         actual_joint = state_out.joint_q.numpy()
         expected_joint = np.array(next_joint_xform)
         np.testing.assert_allclose(actual_joint[:3], expected_joint[:3], atol=1.0e-6)
@@ -11969,9 +12512,9 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
         asserts that Newton body positions match MuJoCo xpos for each
         named body.
         """
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
-        solver._update_newton_state(model, state, solver.mjw_data, state_prev=state)
+        solver._update_newton_state(model, state, state_prev=state)
 
         newton_body_q = state.body_q.numpy()
         mjc_body_to_newton = solver.mjc_body_to_newton.numpy()
@@ -12169,7 +12712,7 @@ class TestMuJoCoSolverQpos0(unittest.TestCase):
         q = state.joint_q.numpy()
         q[0] = 0.5
         state.joint_q.assign(q)
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
         qpos = solver.mjw_data.qpos.numpy()
         np.testing.assert_allclose(qpos[0, 0], 0.5, atol=1e-6, err_msg="With ref=0, qpos should equal joint_q")
 
@@ -13181,8 +13724,7 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
                 robot_builder.add_mjcf(self.MJCF, ctrl_direct=True)
                 builder = newton.ModelBuilder()
                 SolverMuJoCo.register_custom_attributes(builder)
-                # Native MuJoCo supports only single-world models.
-                builder.replicate(robot_builder, 1 if use_mujoco_cpu else 2)
+                builder.replicate(robot_builder, 2)
                 model = builder.finalize()
                 bodies_per_world = model.body_count // model.world_count
                 masses = model.body_mass.numpy()
@@ -13195,13 +13737,12 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
 
                 def damping(solver=solver, use_mujoco_cpu=use_mujoco_cpu):
                     if use_mujoco_cpu:
-                        return -solver.mj_model.actuator_biasprm[None, 0, 2]
+                        return -solver._cpu.model_field("actuator_biasprm")[:, 0, 2]
                     return -solver.mjw_model.actuator_biasprm.numpy()[:, 0, 2]
 
                 initial = damping()
                 self.assertGreater(initial[0], 0.0)
-                if not use_mujoco_cpu:
-                    np.testing.assert_allclose(initial[1], np.sqrt(2.0) * initial[0], rtol=1e-5)
+                np.testing.assert_allclose(initial[1], np.sqrt(2.0) * initial[0], rtol=1e-5)
                 np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[:, 2], 1.0)
 
                 # Inertia edits refresh constants without an actuator notification.
@@ -14137,6 +14678,8 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                     solver.mj_model.tendon_invweight0[:] = 0.0
                     solver.mjw_model.tendon_invweight0.zero_()
                     solver._update_tendon_limit_gains()
+                    if use_cpu:
+                        solver._cpu.flush()
                 else:
                     model.mujoco.tendon_solimp_limit.assign(np.array([[0.95, 1.0, 0.001, 0.5, 2.0]], dtype=np.float32))
                     solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)
@@ -15118,9 +15661,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
     Tests use ``use_mujoco_contacts=False`` explicitly so the
     Newton-contacts kernel (where the override lives) runs. Physical sphere
     tests check normal penetration and damping. Parameter tests read
-    ``mjw_data.contact.solref`` back directly and compare to the
-    ``convert_solref`` conversion of ``(ke·factor, kd·factor)`` —
-    mirroring the joint-limit suite
+    ``mjw_data.contact.solref`` back directly and compare to
+    :meth:`_expected_force_space_solref` — mirroring the joint-limit suite
     pattern (:meth:`TestMuJoCoSolverInvweightScaledSolref
     .test_joint_limit_solref_uses_dof_invweight0`). ``use_mujoco_contacts
     =True`` and the MuJoCo CPU backend remain unsupported for
@@ -15133,18 +15675,22 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         mode = np.full(model.shape_count, SOLREF_MODE_FORCE_SPACE, dtype=np.int32)
         model.mujoco.solref_mode.assign(mode)
 
+    @staticmethod
+    def _add_force_space_box(builder, *, mass: float, ke: float, kd: float):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
+        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd, density=mass / 0.008)
+        builder.add_shape_box(
+            body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg, custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE}
+        )
+        return body
+
     def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
         builder.add_ground_plane()
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
-        cfg = newton.ModelBuilder.ShapeConfig()
-        cfg.ke = ke
-        cfg.kd = kd
-        cfg.density = mass / 0.008  # Box half-extents 0.1 → volume 0.008 m³.
-        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+        body = self._add_force_space_box(builder, mass=mass, ke=ke, kd=kd)
         model = builder.finalize()
         self._make_force_space(model)
         return model, body
@@ -15170,6 +15716,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.fail("No contacts generated; the box never settled onto the plane.")
 
     def _expected_force_space_solref(self, solver, contact_idx: int, *, ke: float, kd: float):
+        """Use the same gain for frictionless contacts and pyramids with ``mu = 1``, ``condim = 3``, and ``impratio = 1``."""
         geom_pair = solver.mjw_data.contact.geom.numpy()[contact_idx]
         geom_a, geom_b = int(geom_pair[0]), int(geom_pair[1])
         geom_bodyid = solver.mjw_model.geom_bodyid.numpy()
@@ -15179,12 +15726,13 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         invw_b = float(body_invweight0[0, body_b, 0]) if body_b >= 0 else 0.0
         dmax = float(solver.mjw_data.contact.solimp.numpy()[contact_idx, 1])
         factor = (invw_a + invw_b) * (1.0 - dmax)
-        solref = convert_solref(max(ke * factor, FLOAT64_EPS), max(kd * factor, FLOAT64_EPS), 1.0, 1.0)
+        damping_factor = factor / math.sqrt(1.0 - dmax)
+        solref = convert_solref(max(ke * factor, FLOAT64_EPS), max(kd * damping_factor, FLOAT64_EPS), 1.0, 1.0)
         return float(solref[0]), float(solref[1])
 
     def test_force_space_contact_solref_uses_invweight0_and_dmax(self):
         """Per-contact ``solref`` must equal the ``convert_solref`` conversion of
-        ``(ke·factor, kd·factor)`` with ``factor = (invw_a + invw_b) * (1 - dmax)``."""
+        ``(ke·factor, kd·factor/sqrt(1 - dmax))`` with ``factor = (invw_a + invw_b) * (1 - dmax)``."""
         ke, kd, mass = 1.0e4, 100.0, 5.0
         model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
@@ -15197,6 +15745,136 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
+
+    def test_force_space_contact_damping_ignores_zero_stiffness(self):
+        """Zero stiffness must not change the damping time constant."""
+        timeconsts = []
+        for ke in (1.0e-12, 0.0):
+            model, _ = self._build_box_on_plane(mass=5.0, ke=ke, kd=100.0)
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+            self._run_to_first_contact(model, solver)
+            timeconsts.append(float(solver.mjw_data.contact.solref.numpy()[0, 0]))
+        self.assertAlmostEqual(timeconsts[1] / timeconsts[0], 1.0, places=5)
+
+    def test_force_space_contact_timeconst_stays_finite_without_damping(self):
+        """Zero damping with a tiny pyramidal gain must keep ``timeconst**2`` finite in float32."""
+        model, _ = self._build_box_on_plane(mass=5.0, ke=1.0e4, kd=0.0)
+        model.shape_material_mu.fill_(2.0e-5)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver)
+        timeconst = solver.mjw_data.contact.solref.numpy()[0, 0]
+        self.assertTrue(np.isfinite(np.square(timeconst, dtype=np.float32)))
+
+    def test_force_space_contact_caps_overdamped_damping(self):
+        """Overdamped shape-material gains keep their stiffness at the refsafe floor."""
+        ke, kd, mass, dt = 1.0e4, 1.0e6, 5.0, 1.0 / 240.0
+        model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver, sim_dt=dt)
+
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        self.assertGreater(count, 0)
+        dmax = solver.mjw_data.contact.solimp.numpy()[:count, 1]
+        timeconst, dampratio = solver.mjw_data.contact.solref.numpy()[:count].T
+        critical_timeconst = np.sqrt(mass / (ke * (1.0 - dmax)))
+        np.testing.assert_allclose(timeconst, 2.0 * dt, rtol=1.0e-5)
+        np.testing.assert_allclose(timeconst * dampratio, critical_timeconst, rtol=1.0e-5)
+
+    def test_force_space_zero_friction_pyramid_rows(self):
+        """Drop zero-friction rows while retaining positive coefficients at MuJoCo's floor."""
+        ke, kd, mass = 1.0e4, 100.0, 5.0
+        for mu, torsional, rolling, condim, scale, expected_dim in (
+            (0.0, 0.0, 0.0, 3, None, 1),
+            (0.0, 0.0, 0.0, 3, 2.0, 1),
+            (MJ_MINMU, 0.0, 0.0, 3, 0.5, 3),
+            (0.0, 0.0, 0.0, 6, None, 1),
+            (0.0, MJ_MINMU, 0.0, 4, None, 4),
+            (0.0, 0.0, MJ_MINMU, 6, None, 6),
+            (1.0, 0.0, 0.0, 4, None, 3),
+            (1.0, 0.0, 0.0, 6, None, 3),
+            (0.5, MJ_MINMU, 0.0, 6, None, 4),
+        ):
+            with self.subTest(mu=mu, torsional=torsional, rolling=rolling, condim=condim, scale=scale):
+                model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
+                model.shape_material_mu.fill_(mu)
+                model.shape_material_mu_torsional.fill_(torsional)
+                model.shape_material_mu_rolling.fill_(rolling)
+                box_mode = friction_mode_from_condim(condim)
+                ground_mode = newton.ShapeFrictionMode.SLIDING_ROLLING if condim == 6 else box_mode
+                model.shape_material_friction_mode.assign([int(ground_mode), int(box_mode)])
+                solver = SolverMuJoCo(
+                    model, use_mujoco_contacts=False, cone="pyramidal", njmax=48, nconmax=20, iterations=10
+                )
+                pipeline = newton.CollisionPipeline(model)
+                contacts = newton.Contacts(20, 0, device=model.device, per_contact_shape_properties=scale is not None)
+                state_in, state_out = model.state(), model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+                pipeline.collide(state_in, contacts)
+                if scale is not None:
+                    contacts.rigid_contact_friction.fill_(scale)
+                solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+
+                nacon = int(solver.mjw_data.nacon.numpy()[0])
+                self.assertGreater(nacon, 0)
+                np.testing.assert_array_equal(solver.mjw_data.contact.dim.numpy()[:nacon], expected_dim)
+                # At mu = impratio = 1, a condim-3 pyramid has the same normal gain as condim 1.
+                if expected_dim == 1 or (expected_dim == 3 and mu == 1.0):
+                    expected = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
+                    np.testing.assert_allclose(solver.mjw_data.contact.solref.numpy()[0], expected, rtol=1.0e-4)
+
+    @requires("pxr.Usd")
+    def test_force_space_contact_solref_from_usd(self):
+        """A USD plane with both a raw solref and Newton material gains matches builder authoring at contact."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+        ke, kd = 6000.0, 75.0
+        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd)
+        raw_solref = [0.01, 0.5]  # Equivalent acceleration-space gains are 40000 and 200.
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        material = UsdShade.Material.Define(stage, "/Material")
+        prim = material.GetPrim()
+        UsdPhysics.MaterialAPI.Apply(prim).CreateDynamicFrictionAttr(cfg.mu)
+        prim.ApplyAPI("NewtonMaterialAPI")
+        prim.GetAttribute("newton:contactStiffness").Set(ke)
+        prim.GetAttribute("newton:contactDamping").Set(kd)
+        plane = UsdGeom.Plane.Define(stage, "/ForceOverRaw").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(plane)
+        UsdShade.MaterialBindingAPI.Apply(plane).Bind(material, materialPurpose="physics")
+        plane.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(SOLREF_MODE_FORCE_SPACE)
+        plane.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        contact_solrefs = {}
+        for source in ("builder", "usd"):
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            if source == "usd":
+                result = builder.add_usd(
+                    stage,
+                    load_visual_shapes=False,
+                    schema_resolvers=[newton.usd.SchemaResolverNewton(), newton.usd.SchemaResolverMjc()],
+                )
+                ground = result["path_shape_map"]["/ForceOverRaw"]
+            else:
+                ground = builder.add_shape_plane(
+                    width=0.0,
+                    length=0.0,
+                    cfg=cfg,
+                    custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE, "mujoco:solref": raw_solref},
+                )
+            self._add_force_space_box(builder, mass=2.0, ke=ke, kd=kd)
+            model = builder.finalize()
+            np.testing.assert_array_equal(model.mujoco.solref_mode.numpy(), [SOLREF_MODE_FORCE_SPACE] * 2)
+            self.assertEqual(model.shape_material_ke.numpy()[ground], ke)
+            self.assertEqual(model.shape_material_kd.numpy()[ground], kd)
+            np.testing.assert_array_equal(model.mujoco.solref.numpy()[ground], np.float32(raw_solref))
+
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+            self._run_to_first_contact(model, solver)
+            contact_solrefs[source] = solver.mjw_data.contact.solref.numpy()[0]
+            expected = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
+            np.testing.assert_allclose(contact_solrefs[source], expected, rtol=1e-4)
+        np.testing.assert_allclose(contact_solrefs["usd"], contact_solrefs["builder"], rtol=1e-4)
 
     def test_per_contact_force_gains_use_body_mass_and_impedance(self):
         """Convert per-contact gains and cap overdamped damping at the timestep floor."""
@@ -15241,6 +15919,188 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     self.assertAlmostEqual(float(timeconst) / expected_timeconst, 1.0, places=5)
                     self.assertAlmostEqual(float(dampratio) / expected_dampratio, 1.0, places=5)
                 np.testing.assert_array_equal(solimp[:, 0], solimp[:, 1])
+
+    def test_hydroelastic_patch_subdivision(self):
+        """Preserve patch response and friction across subdivision, worlds, integrators, and captured timesteps."""
+        if not wp.is_cuda_available():
+            self.skipTest("Requires CUDA")
+        with wp.ScopedDevice("cuda:0"):
+            world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(world)
+            cfg = newton.ModelBuilder.ShapeConfig(
+                is_hydroelastic=True, sdf_max_resolution=8, density=125.0, margin=0.0, gap=0.0, mu=0.5
+            )
+            attrs = {"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE}
+            world.add_shape_box(-1, hx=0.5, hy=0.2, hz=0.1, cfg=cfg, custom_attributes=attrs)
+            for x in (-0.2, 0.2):
+                body = world.add_body(xform=wp.transform((x, 0.0, 0.095), wp.quat_identity()))
+                world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg, custom_attributes=attrs)
+            builder = newton.ModelBuilder()
+            builder.replicate(world, 2)
+            model = builder.finalize()
+            options = {
+                "use_mujoco_contacts": False,
+                "cone": "elliptic",
+                "impratio": 100.0,
+                "nconmax": 16,
+                "njmax": 64,
+                "iterations": 30,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            for settings in ({"cone": None}, {"integrator": "rk4"}):
+                with (
+                    self.subTest(**settings),
+                    self.assertWarnsRegex(NewtonWarning, "hydroelastic patch response requires"),
+                ):
+                    SolverMuJoCo(model, **(options | settings))
+            solver = SolverMuJoCo(model, **options)
+            discrete = SolverMuJoCo(model, integrator="discrete", **options)
+            state, output = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            contacts = newton.Contacts(10, 0, per_contact_shape_properties=True)
+            contacts.rigid_contact_count.fill_(10)
+            contacts.rigid_contact_shape0.assign(np.repeat([0, 3], 5).astype(np.int32))
+            contacts.rigid_contact_shape1.assign(np.array([1, 2, 2, 2, 1, 4, 5, 5, 5, 4], dtype=np.int32))
+            contacts.rigid_contact_point0.assign(
+                np.tile([[-0.2, 0.0, 0.0975]] + [[0.2, 0.0, 0.0975]] * 3 + [[-0.2, 0.0, 0.08]], (2, 1))
+            )
+            contacts.rigid_contact_point1.fill_(wp.vec3(0.0, 0.0, -0.0025))
+            contacts.rigid_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+            contacts.rigid_contact_stiffness.assign(np.array([1.0e4, 1.0e3, 3.0e3, 6.0e3, 1.0e10] * 2))
+            contacts.rigid_contact_damping.assign(0.02 * contacts.rigid_contact_stiffness.numpy())
+            contacts.contact_generation.fill_(1)
+            alias = copy(contacts)  # Share the device buffers before the solver creates any caches.
+            graphs, expected = [], []
+            for dt in (0.001, 0.05):
+                with wp.ScopedCapture() as capture:
+                    solver.step(state, output, None, contacts, dt)
+                graphs.append(capture.graph)
+                wp.capture_launch(capture.graph)
+                expected.append(output.body_qd.numpy().copy())
+                solver.step(state, output, None, contacts, dt)
+                np.testing.assert_allclose(output.body_qd.numpy(), expected[-1], rtol=2.0e-4, atol=1.0e-7)
+            # Backward-Euler spring-damper response: m=1 kg, K=1e4 N/m, C=200 N s/m, depth=5 mm.
+            for dt, velocity in zip((0.001, 0.05), expected, strict=True):
+                speed = dt * 50.0 / (1.0 + dt * 200.0 + dt * dt * 1.0e4)
+                np.testing.assert_allclose(velocity[:, 2], speed, rtol=2.0e-4)
+            # Discrete integration adds the impedance floor's inertia for each pressure row.
+            rows = np.array([1.0, 3.0, 1.0, 3.0])
+            discrete.step(state, output, None, contacts, 0.001)
+            speed = 0.001 * 50.0 / (1.21 + 1.0e-4 * rows)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-5)
+            for index in (0, 1, 0):
+                wp.capture_launch(graphs[index])
+                np.testing.assert_allclose(output.body_qd.numpy(), expected[index], rtol=2.0e-4, atol=1.0e-7)
+                # Contact frames remain orthonormal for native force readouts.
+                frame = solver.mjw_data.contact.frame.numpy()[:10]
+                np.testing.assert_allclose(
+                    frame @ frame.transpose(0, 2, 1), np.tile(np.eye(3), (10, 1, 1)), atol=1.0e-6
+                )
+
+            pose = state.body_q.numpy()
+            # A different buffer can share a generation number but contain only separated rows.
+            separated = copy(contacts)
+            separated.contact_generation = wp.clone(contacts.contact_generation)
+            points = contacts.rigid_contact_point0.numpy()
+            points[:, 2] -= 0.02
+            separated.rigid_contact_point0 = wp.array(points, dtype=wp.vec3)
+            solver.step(state, output, None, separated, 0.001)
+            with wp.ScopedCapture() as capture:
+                solver.step(state, output, None, separated, 0.001)
+            wp.capture_launch(graphs[0])
+            np.testing.assert_allclose(output.body_qd.numpy(), expected[0], rtol=2.0e-4, atol=1.0e-7)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1], 0.95)
+
+            # Rebind the original buffer with refreshed collision data before replaying its old graph.
+            contacts.contact_generation.fill_(2)
+            solver.step(state, output, None, contacts, 0.001)
+            # Changing the timestep at a moved pose must not reclassify held activation rows.
+            moved = pose.copy()
+            moved[:, 2] -= 0.1
+            state.body_q.assign(moved)
+            for graph in (graphs[1], graphs[0]):
+                solver.mjw_data.qacc_warmstart.zero_()
+                wp.capture_launch(graph)
+                activation = solver.mjw_data.contact.dist.numpy()[:10] > -0.09
+                self.assertEqual(np.count_nonzero(activation), 2)
+                np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
+            reused_velocity = output.body_qd.numpy().copy()
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, alias, 0.001)
+            np.testing.assert_allclose(output.body_qd.numpy(), reused_velocity, rtol=2.0e-4, atol=1.0e-7)
+            state.body_q.assign(pose)
+
+            # Unrelated patches and separated activation rows must not change this body's response.
+            contacts.rigid_contact_count.fill_(1)
+            contacts.contact_generation.fill_(3)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 0.001)
+            np.testing.assert_allclose(output.body_qd.numpy()[0], expected[0][0], rtol=2.0e-4, atol=1.0e-7)
+
+            # An explicit zero damping must remain undamped, without a critical-damping fallback.
+            contacts.rigid_contact_damping.zero_()
+            contacts.contact_generation.fill_(4)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 0.001)
+            self.assertAlmostEqual(float(output.body_qd.numpy()[0, 2]), 0.05 / 1.01, delta=1.0e-5)
+            contacts.rigid_contact_damping.assign(0.02 * contacts.rigid_contact_stiffness.numpy())
+
+            # Preload N=50 N: hold below mu * N = 25 N, and slide under a larger load.
+            contacts.rigid_contact_count.fill_(10)
+            contacts.contact_generation.fill_(5)
+            initial_velocity = np.zeros(model.joint_dof_count, dtype=np.float32)
+            initial_velocity[::6] = 5.0e-4
+            state.joint_qd.assign(initial_velocity)
+            load = np.zeros((model.body_count, 6), dtype=np.float32)
+            load[:, 2] = -50.0
+            for force, held in ((10.0, True), (40.0, False)):
+                load[:, 0] = force
+                state.body_f.assign(load)
+                solver.mjw_data.qacc_warmstart.zero_()
+                solver.step(state, output, None, contacts, 0.001)
+                body_velocity = output.body_qd.numpy()
+                velocity = body_velocity[:, 0]
+                if held:
+                    # Native tangential regularization leaves a small residual velocity.
+                    speed = (5.0e-4 + 0.001 * force) / (1.0 + 100.0 * 0.001 * (200.0 + 0.001 * 1.0e4))
+                    np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
+                else:
+                    # The cone can increase normal force while sliding; use the solved normal impulse.
+                    normal_impulse = 0.001 * 50.0 + body_velocity[:, 2]
+                    speed = 5.0e-4 + 0.001 * force - 0.5 * normal_impulse
+                    np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
+
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            discrete.mjw_data.qacc_warmstart.zero_()
+            discrete.step(state, output, None, contacts, 0.001)
+            # Discrete friction retains the floor's inertia and a small damping residual.
+            weight = 100.0 * (1.0e-4 * rows + 0.001 * (200.0 + 0.001 * 1.0e4))
+            speed = (5.0e-4 * (1.0 + 1.0e-4 * weight) + 0.001 * 10.0) / (1.0 + weight)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], speed, rtol=2.0e-5)
+
+            # At the impedance floor, friction must still balance the load at 0.5 mm/s.
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 1.0e-7)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], 5.0e-4, rtol=2.0e-4, atol=1.0e-7)
+
+            # Upper impedance clamping must not amplify the implicit response.
+            contacts.rigid_contact_stiffness.assign(1.0e8 * contacts.rigid_contact_stiffness.numpy())
+            state.body_f.zero_()
+            for tau, velocity in ((0.0, 0.0), (0.02, -0.1)):
+                contacts.rigid_contact_damping.assign(tau * contacts.rigid_contact_stiffness.numpy())
+                contacts.contact_generation.fill_(6 + int(tau > 0.0))
+                initial_velocity.fill(0.0)
+                initial_velocity[2::6] = velocity
+                state.joint_qd.assign(initial_velocity)
+                speed = (velocity + 0.01 * 1.0e12 * 0.005) / (1.0 + 0.01 * tau * 1.0e12 + 0.01**2 * 1.0e12)
+                for response in (solver, discrete):
+                    response.mjw_data.qacc_warmstart.zero_()
+                    response.step(state, output, None, contacts, 0.01)
+                    np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-4)
 
     def _simulate_sphere_contact(
         self,
@@ -15327,6 +16187,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             {"friction_scale": 2.0},
             {"cone": "elliptic", "kf": 0.0},
             {"per_contact": False, "damping": 5000.0},
+            {"mu": 0.0},
         )
         expected_depth = 5.0 * 9.81 / 1.0e4
         for parameters in cases:
@@ -15334,28 +16195,35 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 depth, velocity, dimension, _ = self._simulate_sphere_contact(**parameters)
                 self.assertAlmostEqual(depth / expected_depth, 1.0, delta=0.01)
                 self.assertLess(abs(velocity), 1.0e-5)
-                expected_dim = 1 if parameters.get("kf") == 0.0 else parameters.get("condim", 3)
+                frictionless = parameters.get("kf") == 0.0 or parameters.get("mu") == 0.0
+                expected_dim = 1 if frictionless else parameters.get("condim", 3)
                 self.assertEqual(dimension, expected_dim)
 
-    def test_normal_motion_retains_force_space_damping(self):
-        """Recover the requested damping/stiffness ratio from measured normal motion."""
-        stiffness, damping = 1.0e4, 100.0
-        equilibrium_height = 0.1 - 5.0 * 9.81 / stiffness
-        for cone in ("pyramidal", "elliptic"):
-            with self.subTest(cone=cone):
-                _, _, _, samples = self._simulate_sphere_contact(cone=cone, damping=damping, sample_motion=True)
+    def test_normal_motion_retains_authored_damping(self):
+        """Preserve per-contact relaxation time and shape-material damping ratio."""
+        mass, stiffness, damping = 5.0, 1.0e4, 100.0
+        equilibrium_height = 0.1 - mass * 9.81 / stiffness
+        expected_ratio = damping / (2.0 * math.sqrt(stiffness * mass))
+        for cone, per_contact in (("pyramidal", True), ("pyramidal", False), ("elliptic", True), ("elliptic", False)):
+            with self.subTest(cone=cone, per_contact=per_contact):
+                _, _, _, samples = self._simulate_sphere_contact(
+                    cone=cone, damping=damping, per_contact=per_contact, sample_motion=True
+                )
                 self.assertTrue(np.isfinite(samples).all())
                 self.assertTrue((samples[:, 0] < 0.1).all(), "The sphere must remain in contact")
                 velocity = samples[:, 1]
                 acceleration = (velocity[2:] - velocity[:-2]) / 0.02
                 displacement = samples[1:-1, 0] - equilibrium_height
                 # Normal motion obeys a = -omega_squared * displacement - beta * velocity.
-                # beta/omega_squared = damping/stiffness cancels the solver's added contact inertia.
                 omega_squared, beta = np.linalg.lstsq(
                     np.column_stack((-displacement, -velocity[1:-1])), acceleration, rcond=None
                 )[0]
                 self.assertGreater(omega_squared, 0.0)
-                self.assertAlmostEqual(beta / omega_squared, damping / stiffness, delta=0.0005)
+                if per_contact:
+                    self.assertAlmostEqual(beta / omega_squared, damping / stiffness, delta=0.0005)
+                else:
+                    ratio = beta / (2.0 * math.sqrt(omega_squared))
+                    self.assertAlmostEqual(ratio / expected_ratio, 1.0, delta=0.05)
 
     def test_force_space_contact_solref_uses_two_body_invweight_sum(self):
         """Dynamic-vs-dynamic contact: factor uses the sum of both bodies' invweight0."""
@@ -15435,7 +16303,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), updated_solref_ref, delta=abs(updated_solref_ref) * rel_tol)
-        # Heavier body → smaller factor → larger solref[0] (2 / (kd * factor)).
+        # Heavier body → smaller factor → larger solref[0].
         self.assertGreater(updated_solref_ref, initial_solref_ref)
 
     def test_force_space_contact_mixed_mode_falls_through_to_geom_solref(self):
@@ -15547,8 +16415,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
-        messages = [str(w.message) for w in caught if "SOLREF_MODE_FORCE_SPACE" in str(w.message)]
-        self.assertEqual(len(messages), 0, f"unexpected FORCE_SPACE warning(s): {messages}")
+        messages = [str(w.message) for w in caught if issubclass(w.category, NewtonWarning)]
+        self.assertEqual(len(messages), 0, f"unexpected Newton warning(s): {messages}")
 
     def test_force_space_contact_solref_heterogeneous_mix(self):
         """Heterogeneous ke/kd: the override must blend per-shape values via ``contact_params`` ``mix``.
@@ -15821,7 +16689,7 @@ class TestMuJoCoSolverOverflowObservable(unittest.TestCase):
         state_0, state_1 = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
         contacts = pipeline.contacts()
-        observables = solver.observables({solver.ObservableKind.OVERFLOW})
+        observables = solver.observables({solver.ObservableKind.OVERFLOW, solver.ObservableKind.SOLVER_ITERATIONS})
         return solver, pipeline, state_0, state_1, model.control(), contacts, observables
 
     def test_overflow_lifecycle(self):
@@ -15853,8 +16721,13 @@ class TestMuJoCoSolverOverflowObservable(unittest.TestCase):
         with wp.ScopedCapture() as capture:
             solver.step(s0, s1, ctrl, contacts, dt, observables=obs)
         obs.overflow.zero_()
+        obs.solver_iterations.fill_(-1)
         wp.capture_launch(capture.graph)
         self.assertTrue(int(obs.overflow.numpy()[-1]) & bits.SOLVER_NCONMAX)
+        # The replay also refreshes the iteration counts, in the global entry of this scene.
+        replayed = obs.solver_iterations.numpy()
+        self.assertEqual(int(replayed[-1]), int(solver.mjw_data.solver_niter.numpy()[0]))
+        self.assertEqual(int(replayed[0]), 0)
 
     def test_pipeline_capacity_overflow(self):
         """The pipeline bit fires when contacts exceed ``rigid_contact_max``, independently of nconmax."""
@@ -16728,8 +17601,481 @@ class TestMuJoCoPerWorldMeshContacts(unittest.TestCase):
 
 
 @requires(*MUJOCO_MODULES)
+class TestMuJoCoCPUWorlds(unittest.TestCase):
+    """Verify that the MuJoCo CPU backend simulates every world with its own model properties."""
+
+    WORLD_COUNT = 3
+
+    @staticmethod
+    def _build_model(world_count: int = WORLD_COUNT) -> newton.Model:
+        """Build worlds with a free two-shape base on the ground that carries a position-driven arm and a site."""
+        template = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(template)
+        base = template.add_link(xform=wp.transform((0.0, 0.0, 0.12), wp.quat_identity()))
+        template.add_shape_box(base, hx=0.2, hy=0.15, hz=0.1)
+        template.add_shape_sphere(base, radius=0.05, xform=wp.transform((-0.3, 0.0, 0.0), wp.quat_identity()))
+        arm = template.add_link(xform=wp.transform((0.4, 0.0, 0.12), wp.quat_identity()))
+        template.add_shape_capsule(arm, radius=0.04, half_height=0.15)
+        joints = [
+            template.add_joint_free(base),
+            template.add_joint_revolute(
+                base,
+                arm,
+                axis=newton.Axis.Y,
+                parent_xform=wp.transform((0.2, 0.0, 0.1), wp.quat_identity()),
+                child_xform=wp.transform((-0.2, 0.0, 0.0), wp.quat_identity()),
+                target_ke=40.0,
+                target_kd=2.0,
+                limit_lower=-1.2,
+                limit_upper=1.2,
+                armature=0.01,
+                friction=0.02,
+                actuator_mode=newton.JointTargetMode.POSITION,
+            ),
+        ]
+        template.add_articulation(joints)
+        template.add_site(base)
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.replicate(template, world_count)
+        builder.add_ground_plane()
+        return builder.finalize()
+
+    @staticmethod
+    def _randomize(model: newton.Model, seed: int) -> None:
+        """Give every world its own inertial, contact, joint, actuator, and gravity properties."""
+        rng = np.random.default_rng(seed)
+
+        def scale(array, low, high):
+            values = array.numpy()
+            array.assign(values * rng.uniform(low, high, size=(values.shape[0],) + (1,) * (values.ndim - 1)))
+
+        mass = model.body_mass.numpy()
+        factor = rng.uniform(0.5, 2.0, size=mass.shape).astype(np.float32)
+        model.body_mass.assign(mass * factor)
+        model.body_inv_mass.assign(1.0 / (mass * factor))
+        model.body_inertia.assign(model.body_inertia.numpy() * factor[:, None, None])
+        model.body_inv_inertia.assign(model.body_inv_inertia.numpy() / factor[:, None, None])
+        scale(model.shape_material_mu, 0.3, 1.5)
+        scale(model.shape_scale, 0.8, 1.2)
+        scale(model.joint_armature, 0.5, 3.0)
+        scale(model.joint_friction, 0.5, 3.0)
+        scale(model.joint_target_ke, 0.5, 2.0)
+        scale(model.joint_limit_upper, 0.5, 1.0)
+        gravity = model.gravity.numpy()
+        gravity[: model.world_count, 2] = rng.uniform(-12.0, -6.0, size=model.world_count)
+        model.gravity.assign(gravity)
+
+    @staticmethod
+    def _simulate(solver: SolverMuJoCo, steps: int, observables=None) -> np.ndarray:
+        """Step with a position target on each arm, passing ``observables`` to the last step."""
+        model = solver.model
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        target = control.joint_target_q.numpy().reshape(model.world_count, -1)
+        target[:, -1] = 0.6
+        control.joint_target_q.assign(target.reshape(-1))
+        for step in range(steps):
+            solver.step(state_0, state_1, control, None, 0.002, observables=observables if step == steps - 1 else None)
+            state_0, state_1 = state_1, state_0
+        return state_0.joint_q.numpy().reshape(model.world_count, -1)
+
+    def test_per_world_properties_match_mujoco_warp(self):
+        """Mirror every per-world model field natively and reproduce MuJoCo Warp's trajectories.
+
+        Properties are randomized before construction and again at runtime, so both
+        the compiled template and ``notify_model_changed`` must reach every world.
+        """
+        model = self._build_model()
+        joint_q = model.joint_q.numpy().reshape(self.WORLD_COUNT, -1)
+        joint_q[:, 7] = (0.0, 0.2, -0.3)
+        model.joint_q.assign(joint_q.reshape(-1))
+        self._randomize(model, seed=1)
+        impratio = np.array([1.0, 2.0, 4.0, 1.0], dtype=np.float32)
+        model.mujoco.impratio.assign(impratio)
+        cpu = SolverMuJoCo(model, use_mujoco_cpu=True, nthread=2)
+        serial = SolverMuJoCo(model, use_mujoco_cpu=True, nthread=1)
+        warp = SolverMuJoCo(model)
+        self.assertEqual(cpu._cpu.nworld, self.WORLD_COUNT)
+
+        self._randomize(model, seed=2)
+        for solver in (cpu, serial, warp):
+            solver.notify_model_changed(ModelFlags.ALL)
+
+        for name in _MJW_BATCHED_MODEL_FIELDS:
+            native = cpu._cpu.model_field(name)
+            if not native.size:
+                continue
+            with self.subTest(field=name):
+                mirrored = getattr(cpu.mjw_model, name).numpy().reshape(native.shape)
+                # Size components that a geom's collision shape ignores keep their compiled values.
+                used = np.broadcast_to(cpu._cpu.model_field_masks.get(name, True), native.shape)
+                np.testing.assert_allclose(native[used], mirrored[used], rtol=1.0e-6, atol=1.0e-7)
+                if name in ("body_mass", "geom_friction", "geom_size", "dof_armature", "dof_frictionloss", "jnt_range"):
+                    self.assertFalse(np.allclose(native[0], native[1]))
+                    randomized = getattr(warp.mjw_model, name).numpy().reshape(native.shape)
+                    np.testing.assert_allclose(native[used], randomized[used], rtol=1.0e-5)
+        np.testing.assert_allclose(cpu._cpu.option("gravity"), model.gravity.numpy()[: self.WORLD_COUNT], rtol=1.0e-6)
+        np.testing.assert_array_equal(cpu._cpu.option("impratio"), impratio[: self.WORLD_COUNT])
+        # The solver's native model shows the first world.
+        np.testing.assert_array_equal(cpu.mj_model.body_mass, cpu._cpu.model_field("body_mass")[0])
+        np.testing.assert_array_equal(cpu.mj_model.opt.gravity, cpu._cpu.option("gravity")[0])
+
+        kinds = {
+            cpu.ObservableKind.BODY_QDD,
+            cpu.ObservableKind.BODY_PARENT_F,
+            cpu.ObservableKind.QFRC_ACTUATOR,
+            cpu.ObservableKind.QFRC_BIAS,
+            cpu.ObservableKind.QFRC_CONSTRAINT,
+            cpu.ObservableKind.QFRC_FRICTIONLOSS,
+        }
+        observables_cpu, observables_warp = cpu.observables(kinds), warp.observables(kinds)
+        q_cpu = self._simulate(cpu, 100, observables_cpu)
+        np.testing.assert_array_equal(self._simulate(serial, 100), q_cpu)
+        # The backends agree to 1e-6 here and to 1e-3 on the forces below, whose scale is 1 to 300.
+        np.testing.assert_allclose(q_cpu, self._simulate(warp, 100, observables_warp), atol=1.0e-4)
+        # The worlds diverge, so the match above is not a shared trajectory.
+        self.assertGreater(np.abs(q_cpu[1:, 7] - q_cpu[0, 7]).min(), 1.0e-2)
+        dofs_per_world = model.joint_dof_count // self.WORLD_COUNT
+        for kind in sorted(kinds):
+            with self.subTest(observable=kind):
+                values = getattr(observables_cpu, kind).numpy()
+                np.testing.assert_allclose(values, getattr(observables_warp, kind).numpy(), rtol=1.0e-3, atol=1.0e-2)
+        actuator = observables_cpu.qfrc_actuator.numpy().reshape(self.WORLD_COUNT, dofs_per_world)[:, -1]
+        self.assertGreater(np.abs(actuator).min(), 0.1)
+        self.assertGreater(np.ptp(actuator), 0.1)
+
+    def test_contact_observables_cover_every_world(self):
+        """Export each world's contacts, whose forces balance its own weight at rest."""
+        model = self._build_model()
+        self._randomize(model, seed=3)
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=solver.get_max_contact_count())
+        contacts = pipeline.contacts()
+        observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+        state_0, state_1 = model.state(), model.state()
+        for _ in range(250):
+            solver.step(state_0, state_1, None, None, 0.002)
+            state_0, state_1 = state_1, state_0
+        # The first export must already see the step's contacts.
+        solver.step(state_0, state_1, None, contacts, 0.002, observables=observables)
+
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        self.assertEqual(count, sum(data.ncon for _, data in solver._cpu.worlds()))
+        self.assertGreaterEqual(count, 3 * self.WORLD_COUNT)
+        shape_world = model.shape_world.numpy()
+        shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+        contact_world = np.maximum(shape_world[contacts.rigid_contact_shape0.numpy()[:count]], shape_world[shape1])
+        force = observables.contact_f.numpy()[:count, 2]
+        # MuJoCo's first geom is the ground plane, so the wrench on it points down.
+        support = np.array([-force[contact_world == world].sum() for world in range(self.WORLD_COUNT)])
+        bodies_per_world = model.body_count // self.WORLD_COUNT
+        mass = model.body_mass.numpy().reshape(self.WORLD_COUNT, bodies_per_world).sum(axis=1)
+        weight = -mass * model.gravity.numpy()[: self.WORLD_COUNT, 2]
+        self.assertGreater(np.ptp(weight), 1.0)
+        np.testing.assert_allclose(support, weight, rtol=2.0e-2)
+
+    def test_contact_forces_match_native_worlds(self):
+        """Export the contact forces MuJoCo reports for each world, for both friction cones."""
+        for cone in ("pyramidal", "elliptic"):
+            with self.subTest(cone=cone):
+                model = self._build_model()
+                self._randomize(model, seed=5)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, cone=cone)
+                mujoco = solver._mujoco
+                contacts = newton.Contacts(solver.get_max_contact_count(), 0, device=model.device)
+                observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+                state_0, state_1 = model.state(), model.state()
+                # Long enough for every world to come to rest on its contacts.
+                for step in range(400):
+                    exported = observables if step == 399 else None
+                    solver.step(state_0, state_1, None, contacts if exported else None, 0.002, observables=exported)
+                    state_0, state_1 = state_1, state_0
+
+                expected = []
+                for native, data in solver._cpu.worlds():
+                    self.assertGreater(data.ncon, 0)
+                    for contact in range(data.ncon):
+                        wrench = np.zeros(6)
+                        mujoco.mj_contactForce(native, data, contact, wrench)
+                        frame = data.contact.frame[contact].reshape(3, 3)
+                        # Newton stores the wrench on the first shape in world coordinates, about its body's COM.
+                        force, torque = -(frame.T @ wrench[:3]), -(frame.T @ wrench[3:])
+                        body = native.geom_bodyid[data.contact.geom[contact, 0]]
+                        reference = data.xipos[body] if body > 0 else np.zeros(3)
+                        torque += np.cross(data.contact.pos[contact] - reference, force)
+                        expected.append(np.concatenate((force, torque)))
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertEqual(count, len(expected))
+                expected = np.array(expected)
+                self.assertGreater(np.abs(expected[:, 2]).max(), 1.0)
+                np.testing.assert_allclose(observables.contact_f.numpy()[:count], expected, rtol=1.0e-4, atol=1.0e-4)
+
+    def test_inferred_weld_poses_are_frozen(self):
+        """Clear the weld-inference flags of every native world, so constants refreshes keep the compiled poses."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                template = newton.ModelBuilder()
+                bodies = [template.add_link(mass=0.01) for _ in range(3)]
+                joints = [template.add_joint_revolute(-1, bodies[0])]
+                joints += [template.add_joint_revolute(parent, child) for parent, child in itertools.pairwise(bodies)]
+                template.add_articulation(joints)
+                template.add_joint_fixed(
+                    bodies[2],
+                    bodies[0],
+                    parent_xform=wp.transform((0.0, 0.0, -0.45), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.1, -0.3), wp.quat_identity()),
+                )
+                builder = newton.ModelBuilder()
+                builder.bound_inertia = builder.bound_mass = 0.01
+                builder.replicate(template, 2)
+                model = builder.finalize(device=device)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_switchable_roots=False)
+                np.testing.assert_array_equal(solver._cpu.model_field("eq_data")[..., 11], 0.0)
+
+    def _cpu_stepping(self, seed: int = 7):
+        """Return a randomized CPU-device model with its CPU-backend solver, states, and a position target."""
+        with wp.ScopedDevice("cpu"):
+            model = self._build_model()
+        self._randomize(model, seed=seed)
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        target = control.joint_target_q.numpy().reshape(model.world_count, -1)
+        target[:, -1] = 0.6
+        control.joint_target_q.assign(target.reshape(-1))
+        return model, solver, state_0, state_1, control
+
+    def test_step_replays_from_cpu_graph(self):
+        """Replay captured steps, including the native MuJoCo call and their timesteps, as stepping directly does."""
+        timesteps = (0.002, 0.001)
+        final = []
+        for capture_steps in (False, True):
+            model, solver, state_0, state_1, control = self._cpu_stepping()
+
+            def step_twice(solver=solver, state_0=state_0, state_1=state_1, control=control):
+                solver.step(state_0, state_1, control, None, timesteps[0])
+                solver.step(state_1, state_0, control, None, timesteps[1])
+
+            if capture_steps:
+                with wp.ScopedCapture(device="cpu") as capture:
+                    step_twice()
+                # Capturing records the steps without running them.
+                self.assertEqual(solver.mj_data.time, 0.0)
+                for _ in range(50):
+                    wp.capture_launch(capture.graph)
+            else:
+                for _ in range(50):
+                    step_twice()
+            final.append(state_0.joint_q.numpy())
+            # Both native handles show the replayed worlds, whichever is read first.
+            self.assertEqual(solver.mj_model.opt.timestep, timesteps[1])
+            self.assertAlmostEqual(solver.mj_data.time, 50 * sum(timesteps), places=9)
+        self.assertGreater(np.ptp(final[0].reshape(model.world_count, -1)[:, -1]), 1.0e-3)
+        np.testing.assert_array_equal(final[1], final[0])
+
+        # Stepping directly continues from the replayed state.
+        solver.step(state_0, state_1, control, None, 0.004)
+        self.assertAlmostEqual(solver.mj_data.time, 50 * sum(timesteps) + 0.004, places=9)
+
+    def test_cpu_graph_allows_mujoco_callback_to_read_native_handles(self):
+        """Let a MuJoCo callback read the solver's native handles while a replay runs the batch."""
+        _, solver, state_0, state_1, control = self._cpu_stepping()
+        mujoco = solver._mujoco
+        with wp.ScopedCapture(device="cpu") as capture:
+            solver.step(state_0, state_1, control, None, 0.002)
+        wp.capture_launch(capture.graph)
+        seen = []
+
+        def read_handles(model, data):
+            seen.append((solver.mj_model.opt.timestep, solver.mj_data.time))
+
+        callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(read_handles)
+        mujoco.set_mjcb_control(callback)
+        try:
+            wp.capture_launch(capture.graph)
+        finally:
+            mujoco.set_mjcb_control(None)
+        self.assertGreaterEqual(len(seen), self.WORLD_COUNT)
+        self.assertAlmostEqual(solver.mj_data.time, 0.004, places=9)
+
+    def test_cpu_graph_outlives_solver(self):
+        """Replay a graph after its solver is gone; the graph keeps the native worlds alive."""
+        _, solver, state_0, state_1, control = self._cpu_stepping()
+        with wp.ScopedCapture(device="cpu") as capture:
+            solver.step(state_0, state_1, control, None, 0.002)
+            solver.step(state_1, state_0, control, None, 0.002)
+        batch = weakref.ref(solver._cpu.batch)
+        initial = state_0.joint_q.numpy().copy()
+        del solver
+        gc.collect()
+        self.assertIsNotNone(batch())
+        for _ in range(20):
+            wp.capture_launch(capture.graph)
+        self.assertGreater(np.abs(state_0.joint_q.numpy() - initial).max(), 1.0e-4)
+        del capture
+        gc.collect()
+        self.assertIsNone(batch())
+
+    def test_cpu_graph_reports_failures_and_rejects_host_work(self):
+        """Raise a replayed step's failure at the next solver call, and reject captures a replay could not repeat."""
+        model, solver, state_0, state_1, control = self._cpu_stepping()
+        step, failing = solver._cpu.batch.step, [False]
+
+        def step_or_fail():
+            if failing[0]:
+                raise ValueError("native step failed")
+            step()
+
+        solver._cpu.batch.step = step_or_fail
+        with wp.ScopedCapture(device="cpu") as capture:
+            solver.step(state_0, state_1, control, None, 0.002)
+        failing[0] = True
+        with self.assertWarnsRegex(newton.NewtonWarning, "native step failed"):
+            wp.capture_launch(capture.graph)
+        failing[0] = False
+        with self.assertRaisesRegex(ValueError, "native step failed"):
+            solver.step(state_0, state_1, control, None, 0.002)
+        # The failure is reported once.
+        solver.step(state_0, state_1, control, None, 0.002)
+
+        contacts = newton.Contacts(solver.get_max_contact_count(), 0, device=model.device)
+        observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+        with self.assertRaisesRegex(RuntimeError, "only replay plain steps"):
+            with wp.ScopedCapture(device="cpu"):
+                solver.step(state_0, state_1, control, contacts, 0.002, observables=observables)
+        with self.assertRaisesRegex(RuntimeError, "only replay plain steps"):
+            with wp.ScopedCapture(device="cpu"):
+                solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+        # A saved graph would call a function of this process from another one.
+        with self.assertRaisesRegex(RuntimeError, "cannot be saved"):
+            with wp.ScopedCapture(device="cpu", apic=True):
+                solver.step(state_0, state_1, control, None, 0.002)
+
+    def test_omitted_targets_keep_controls(self):
+        """Keep the native controls of targets that the control no longer carries, as on MuJoCo Warp."""
+        model = self._build_model()
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        target = control.joint_target_q.numpy().reshape(model.world_count, -1)
+        target[:, -1] = 0.6
+        control.joint_target_q.assign(target.reshape(-1))
+        ctrl = solver._cpu.batch.bind("ctrl")
+        solver.step(state_0, state_1, control, None, 0.002)
+        self.assertGreater(np.abs(ctrl).min(), 0.1)
+        previous = ctrl.copy()
+        control.joint_target_q = None
+        solver.step(state_1, state_0, control, None, 0.002)
+        np.testing.assert_array_equal(ctrl, previous)
+
+    def test_kinematic_root_in_one_world(self):
+        """Hold a root kinematic in one world while the same root falls in the others."""
+        model = self._build_model()
+        bodies_per_world = model.body_count // self.WORLD_COUNT
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+        flags = model.body_flags.numpy()
+        flags[bodies_per_world] |= int(newton.BodyFlags.KINEMATIC)
+        model.body_flags.assign(flags)
+        solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
+        state_0, state_1 = model.state(), model.state()
+        for _ in range(50):
+            solver.step(state_0, state_1, None, None, 0.002)
+            state_0, state_1 = state_1, state_0
+        height = state_0.body_q.numpy().reshape(self.WORLD_COUNT, bodies_per_world, 7)[:, 0, 2]
+        self.assertAlmostEqual(float(height[1]), 0.12, places=5)
+        self.assertLess(float(height[0]), 0.08)
+        self.assertLess(float(height[2]), 0.08)
+
+    def test_cpu_graph_follows_kinematic_root_switch(self):
+        """Hold a root that became kinematic after the capture, as stepping directly does."""
+        final = []
+        for capture_steps in (False, True):
+            with wp.ScopedDevice("cpu"):
+                model = self._build_model()
+            bodies_per_world = model.body_count // self.WORLD_COUNT
+            solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+            state_0, state_1 = model.state(), model.state()
+            if capture_steps:
+                with wp.ScopedCapture(device="cpu") as capture:
+                    solver.step(state_0, state_1, None, None, 0.002)
+                    solver.step(state_1, state_0, None, None, 0.002)
+            flags = model.body_flags.numpy()
+            flags[bodies_per_world] |= int(newton.BodyFlags.KINEMATIC)
+            model.body_flags.assign(flags)
+            solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
+            for _ in range(25):
+                if capture_steps:
+                    wp.capture_launch(capture.graph)
+                else:
+                    solver.step(state_0, state_1, None, None, 0.002)
+                    solver.step(state_1, state_0, None, None, 0.002)
+            final.append(state_0.body_q.numpy())
+        height = final[1].reshape(self.WORLD_COUNT, bodies_per_world, 7)[:, 0, 2]
+        self.assertAlmostEqual(float(height[1]), 0.12, places=5)
+        self.assertLess(float(height[0]), 0.08)
+        np.testing.assert_array_equal(final[1], final[0])
+
+    def test_shape_updates_reach_native_collision(self):
+        """Collide with the shapes that one world moves or resizes at runtime.
+
+        MuJoCo caches midphase boxes and whether a geom or site shares its
+        body's frame, so the box and site at the body origin, the offset
+        sphere, and the capsule exercise different caches.
+        """
+        model = self._build_model()
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        # Lower world 0's box and world 1's sphere below their base, and move world 0's site.
+        shapes_per_world = (model.shape_count - 1) // self.WORLD_COUNT
+        box, sphere, site = 0, shapes_per_world + 1, 3
+        transform = model.shape_transform.numpy()
+        transform[box, :3] = (0.0, 0.0, -0.4)
+        transform[sphere, :3] = (0.0, 0.0, -0.45)
+        transform[site, :3] = (0.0, 0.3, 0.0)
+        model.shape_transform.assign(transform)
+        # Shrink world 2's capsule to a sphere; a size component that its shape uses may become zero.
+        capsule = 2 * shapes_per_world + 2
+        scale = model.shape_scale.numpy()
+        scale[capsule, 1] = 0.0
+        model.shape_scale.assign(scale)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+        geoms = solver.mjc_geom_to_newton_shape.numpy()
+        capsule_geom = int(np.flatnonzero(geoms[2] == capsule)[0])
+        half_heights = solver._cpu.model_field("geom_size")[:, capsule_geom, 1]
+        np.testing.assert_allclose(half_heights, (0.15, 0.15, 0.0))
+
+        fresh = SolverMuJoCo(model, use_mujoco_cpu=True)
+        state_0, state_1 = model.state(), model.state()
+        # Raise the bases beyond the contact gap, so that only the lowered shapes stay in range.
+        joint_q = state_0.joint_q.numpy().reshape(self.WORLD_COUNT, -1)
+        joint_q[:, 2] = 0.5
+        state_0.joint_q.assign(joint_q.reshape(-1))
+        for candidate in (solver, fresh):
+            candidate.step(state_0, state_1, None, None, 0.002)
+        lowered = {0: int(np.flatnonzero(geoms[0] == box)[0]), 1: int(np.flatnonzero(geoms[1] == sphere)[0])}
+        for world, ((_, data), (_, fresh_data)) in enumerate(
+            zip(solver._cpu.worlds(), fresh._cpu.worlds(), strict=True)
+        ):
+            pairs = [sorted(map(tuple, d.contact.geom[: d.ncon].tolist())) for d in (data, fresh_data)]
+            self.assertEqual(pairs[0], pairs[1])
+            # Only the lowered shape of a world reaches the ground.
+            touching = {geom for pair in pairs[0] for geom in pair if geom != 0}
+            self.assertEqual(touching, {lowered[world]} if world in lowered else set())
+            np.testing.assert_allclose(data.site_xpos, fresh_data.site_xpos, atol=1.0e-6)
+        np.testing.assert_allclose(solver._cpu.batch.bind("site_xpos")[:, 0, 1], (0.3, 0.0, 0.0), atol=1.0e-6)
+
+    def test_thread_count_validation(self):
+        """Reject thread counts that are not positive integers or target MuJoCo Warp."""
+        model = self._build_model(world_count=1)
+        with self.assertRaisesRegex(ValueError, "nthread must be positive"):
+            SolverMuJoCo(model, use_mujoco_cpu=True, nthread=0)
+        with self.assertRaisesRegex(TypeError, "nthread must be an integer"):
+            SolverMuJoCo(model, use_mujoco_cpu=True, nthread=1.5)
+        with self.assertRaisesRegex(ValueError, "only supported by the MuJoCo CPU backend"):
+            SolverMuJoCo(model, nthread=2)
+        self.assertEqual(SolverMuJoCo(model, use_mujoco_cpu=True, nthread=4)._cpu.nthread, 1)
+
+
+@requires(*MUJOCO_MODULES)
 class TestMuJoCoWithoutBodyForces(unittest.TestCase):
-    """Steps with ``State.body_f = None``."""
+    """Steps without optional force or control arrays."""
 
     DT = 0.01
 
@@ -16750,6 +18096,122 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     solver.step(states[0], states[1], control, None, self.DT)
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
+
+    def test_control_without_arrays(self):
+        """Treat a ``Control`` without ``joint_f`` or targets like one with zero forces and default targets."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        joint = builder.add_joint_revolute(
+            -1,
+            link,
+            axis=newton.Axis.Y,
+            target_ke=10.0,
+            target_kd=2.0,
+            actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+        )
+        builder.add_articulation([joint])
+        ball_link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        ball = builder.add_joint_ball(-1, ball_link, actuator_mode=newton.JointTargetMode.POSITION_VELOCITY)
+        builder.joint_target_ke[-3:] = [10.0] * 3
+        builder.joint_target_kd[-3:] = [2.0] * 3
+        builder.add_articulation([ball])
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                results = []
+                for case in ("zero joint_f", "no joint_f", "empty"):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    states = [model.state(), model.state()]
+                    control = newton.Control() if case == "empty" else model.control()
+                    if case == "no joint_f":
+                        control.joint_f = None
+                    for _ in range(3):
+                        solver.step(states[0], states[1], control, None, self.DT)
+                        states.reverse()
+                    results.append(states[0].joint_q.numpy())
+                self.assertGreater(abs(results[0][0]), 1.0e-4)
+                np.testing.assert_array_equal(results[1], results[0])
+                np.testing.assert_array_equal(results[2], results[0])
+
+                # Without targets, the actuator controls keep the previous step's values.
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                control = model.control()
+                control.joint_target_q.fill_(0.5)
+                control.joint_target_qd.fill_(-0.5)
+                solver.step(states[0], states[1], control, None, self.DT)
+                mj_ctrl = solver.mj_data.ctrl if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0]
+                previous = np.array(mj_ctrl, copy=True)
+                self.assertTrue(np.all(previous != 0.0))
+                solver.step(states[1], states[0], newton.Control(), None, self.DT)
+                mj_ctrl = solver.mj_data.ctrl if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0]
+                np.testing.assert_array_equal(mj_ctrl, previous)
+
+
+@requires(*MUJOCO_MODULES)
+class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
+    def test_one_actuator_applies_both_targets(self):
+        """Apply kp and kd of a POSITION_VELOCITY axis through one MuJoCo Warp actuator, holding each missing target."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                self._check_one_actuator(use_mujoco_cpu)
+
+    def _check_one_actuator(self, use_mujoco_cpu):
+        world_count = 1 if use_mujoco_cpu else 2
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for add_joint in (template.add_joint_revolute, template.add_joint_prismatic):
+            link = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            joint = add_joint(
+                -1,
+                link,
+                axis=newton.Axis.Y,
+                target_ke=10.0,
+                target_kd=2.0,
+                actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+            )
+            template.add_articulation([joint])
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(template, world_count)
+        model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+        dof_count = model.joint_dof_count
+        model.joint_target_ke.assign(np.linspace(10.0, 40.0, dof_count, dtype=np.float32))
+        model.joint_target_kd.assign(np.array([2.0, 0.0, 3.0, 1.0][:dof_count], dtype=np.float32))
+        solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+        solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        # Native MuJoCo keeps the actuator pair.
+        self.assertEqual(solver.mj_model.nu, 4 if use_mujoco_cpu else 2)
+        q, qd = np.float32(0.1), np.float32(-0.2)
+
+        def check(control, target_q, target_qd):
+            state, next_state = model.state(), model.state()
+            state.joint_q.fill_(q)
+            state.joint_qd.fill_(qd)
+            solver.step(state, next_state, control, None, 0.002)
+            if use_mujoco_cpu:
+                force = np.array(solver.mj_data.qfrc_actuator).reshape(-1)
+            else:
+                force = solver.mjw_data.qfrc_actuator.numpy().reshape(-1)
+            kp, kd = model.joint_target_ke.numpy(), model.joint_target_kd.numpy()
+            np.testing.assert_allclose(force, kp * (target_q - q) + kd * (target_qd - qd), rtol=1e-5)
+
+        def control_with(target_q, target_qd):
+            control = model.control()
+            for name, value in (("joint_target_q", target_q), ("joint_target_qd", target_qd)):
+                if value is None:
+                    setattr(control, name, None)
+                else:
+                    getattr(control, name).fill_(value)
+            return control
+
+        check(control_with(0.5, 0.3), 0.5, 0.3)
+        # A missing target array keeps that target, as a separate actuator's ctrl would.
+        check(control_with(None, -0.4), 0.5, -0.4)
+        check(control_with(-0.2, None), -0.2, -0.4)
+        # Notified gains apply to held targets.
+        model.joint_target_ke.assign(model.joint_target_ke.numpy() * 3.0)
+        solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        check(newton.Control(), -0.2, -0.4)
+        check(None, -0.2, -0.4)
 
 
 if __name__ == "__main__":

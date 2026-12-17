@@ -1467,7 +1467,7 @@ class TestMenagerieUSD(TestMenagerieBase):
                 q /= np.linalg.norm(q)
 
         state.joint_q.assign(joint_q_np)
-        solver._update_mjc_data(solver.mjw_data, model, state)
+        solver._update_mjc_data(model, state)
 
         # Remap Newton-layout qpos into native-layout before copying.
         newton_qpos = solver.mjw_data.qpos.numpy()
@@ -1848,7 +1848,6 @@ class TestMenagerieUSD_ApptronikApollo(TestMenagerieUSD):
     robot_xml = "apptronik_apollo.xml"
     usd_asset_folder = "apptronik_apollo"
     usd_scene_file = "usd_structured/apptronik_apollo.usda"
-    allow_standalone_world_roots = True
 
     num_steps = 20
     fk_enabled = True
