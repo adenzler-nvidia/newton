@@ -3114,6 +3114,7 @@ _SDF_SAMPLER = _os.environ.get("NEWTON_SDF_SAMPLER", "hw")
 _MEM_PAIRED = wp.constant(_os.environ.get("NEWTON_SDF_MEM_PAIRED", "1") == "1")
 _MEM_KEEPALIVE = []
 _FLAT_PROBE = _os.environ.get("NEWTON_SDF_FLAT_PROBE", "1") == "1"
+_GRAD_FD = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "fd"
 
 
 def _attach_memory_copy(sdf_params, sparse_data, device):
@@ -3289,6 +3290,19 @@ def _make_soft_samplers(read_corners):
             diff_mag = wp.length(diff)
             if diff_mag > 0.0:
                 return diff / diff_mag
+        if wp.static(_GRAD_FD):
+            # The HW stencil in float32: centred differences over one voxel, continuous across cells.
+            hx = 0.5 / sdf.inv_sdf_dx[0]
+            hy = 0.5 / sdf.inv_sdf_dx[1]
+            hz = 0.5 / sdf.inv_sdf_dx[2]
+            ex = wp.vec3(hx, 0.0, 0.0)
+            ey = wp.vec3(0.0, hy, 0.0)
+            ez = wp.vec3(0.0, 0.0, hz)
+            return wp.vec3(
+                (value(sdf, local_pos + ex) - value(sdf, local_pos - ex)) * sdf.inv_sdf_dx[0],
+                (value(sdf, local_pos + ey) - value(sdf, local_pos - ey)) * sdf.inv_sdf_dx[1],
+                (value(sdf, local_pos + ez) - value(sdf, local_pos - ez)) * sdf.inv_sdf_dx[2],
+            )
         f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
         c, tx, ty, tz, cell_fraction = read_corners(sdf, f)
         ux = 1.0 - tx
