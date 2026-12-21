@@ -3117,6 +3117,7 @@ _MEM_KEEPALIVE = []
 _FLAT_PROBE = _os.environ.get("NEWTON_SDF_FLAT_PROBE", "1") == "1"
 _GRAD_FD = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "fd"
 _GRAD_CONT = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "cont"
+_GRAD_CONT2 = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "cont2"
 _CONT_COARSE_ANALYTIC = _os.environ.get("NEWTON_SDF_CONT_COARSE", "fd") == "analytic"
 
 
@@ -3403,6 +3404,128 @@ def _mem_cont_grad(sdf: TextureSDFData, loc: _CellLookup) -> wp.vec3:
     return wp.cw_mul(wp.vec3(gx, gy, gz), sdf.inv_sdf_dx) * (sdf.mem_range * (1.0 / 65535.0))
 
 
+@wp.func
+def _brick_base(sdf: TextureSDFData, slot: wp.uint32) -> int:
+    n = sdf.subgrid_size + 1
+    nb = sdf.brick_blocks
+    bx = int(slot & wp.uint32(0x3FF))
+    by = int((slot >> wp.uint32(10)) & wp.uint32(0x3FF))
+    bz = int((slot >> wp.uint32(20)) & wp.uint32(0x3FF))
+    return ((bz * nb + by) * nb + bx) * n * n * n
+
+
+@wp.func
+def _ld_pair(sdf: TextureSDFData, i: int) -> wp.vec2:
+    if wp.static(_MEM_PAIRED):
+        w = wp.array(ptr=sdf.bricks_ptr, shape=(1 << 30,), dtype=wp.uint32)[i]
+        return wp.vec2(float(w & wp.uint32(0xFFFF)), float(w >> wp.uint32(16)))
+    h = wp.array(ptr=sdf.bricks16_ptr, shape=(1 << 30,), dtype=wp.uint16)
+    return wp.vec2(float(h[i]), float(h[i + 1]))
+
+
+@wp.func
+def _ld_one(sdf: TextureSDFData, i: int) -> float:
+    if wp.static(_MEM_PAIRED):
+        return float(wp.array(ptr=sdf.bricks_ptr, shape=(1 << 30,), dtype=wp.uint32)[i] & wp.uint32(0xFFFF))
+    return float(wp.array(ptr=sdf.bricks16_ptr, shape=(1 << 30,), dtype=wp.uint16)[i])
+
+
+@wp.func
+def _plane_source(sdf: TextureSDFData, base: int, e: int, axis: int, loc: _CellLookup) -> wp.vec2i:
+    """(brick base, local index) holding plane ``e`` along ``axis``; base -1 when no brick holds it."""
+    s8 = sdf.subgrid_size
+    if e >= 0 and e <= s8:
+        return wp.vec2i(base, e)
+    d = 1
+    le = e - s8
+    if e < 0:
+        d = -1
+        le = e + s8
+    cx = loc.x_base
+    cy = loc.y_base
+    cz = loc.z_base
+    slots = sdf.subgrid_start_slots
+    if axis == 0:
+        cx = cx + d
+    elif axis == 1:
+        cy = cy + d
+    else:
+        cz = cz + d
+    if cx < 0 or cy < 0 or cz < 0 or cx >= slots.shape[0] or cy >= slots.shape[1] or cz >= slots.shape[2]:
+        return wp.vec2i(-1, 0)
+    slot = slots[cx, cy, cz]
+    if slot >= SLOT_LINEAR:
+        return wp.vec2i(-1, 0)
+    return wp.vec2i(_brick_base(sdf, slot), le)
+
+
+@wp.func
+def _mem_cont2_grad(sdf: TextureSDFData, loc: _CellLookup) -> wp.vec3:
+    """The HW centred-difference gradient from unpadded bricks; planes beyond the brick come from its neighbour."""
+    n = sdf.subgrid_size + 1
+    sy = n
+    sz = n * n
+    base = _brick_base(sdf, loc.start_slot)
+    lx = loc.ix - loc.x_base * sdf.subgrid_size
+    ly = loc.iy - loc.y_base * sdf.subgrid_size
+    lz = loc.iz - loc.z_base * sdf.subgrid_size
+    tx = loc.tx
+    ty = loc.ty
+    tz = loc.tz
+    ex = lx - 1
+    if tx >= 0.5:
+        ex = lx + 2
+    ey = ly - 1
+    if ty >= 0.5:
+        ey = ly + 2
+    ez = lz - 1
+    if tz >= 0.5:
+        ez = lz + 2
+    px = _plane_source(sdf, base, ex, 0, loc)
+    py = _plane_source(sdf, base, ey, 1, loc)
+    pz = _plane_source(sdf, base, ez, 2, loc)
+    i = base + lz * sz + ly * sy + lx
+    a00 = _ld_pair(sdf, i)
+    a10 = _ld_pair(sdf, i + sy)
+    a01 = _ld_pair(sdf, i + sz)
+    a11 = _ld_pair(sdf, i + sz + sy)
+    ix = wp.max(px[0], 0) + lz * sz + ly * sy + px[1]
+    x00 = _ld_one(sdf, ix)
+    x10 = _ld_one(sdf, ix + sy)
+    x01 = _ld_one(sdf, ix + sz)
+    x11 = _ld_one(sdf, ix + sz + sy)
+    iy = wp.max(py[0], 0) + lz * sz + py[1] * sy + lx
+    y0 = _ld_pair(sdf, iy)
+    y1 = _ld_pair(sdf, iy + sz)
+    iz = wp.max(pz[0], 0) + pz[1] * sz + ly * sy + lx
+    z0 = _ld_pair(sdf, iz)
+    z1 = _ld_pair(sdf, iz + sy)
+    p0 = _bilerp(a00[0], a10[0], a01[0], a11[0], ty, tz)
+    p1 = _bilerp(a00[1], a10[1], a01[1], a11[1], ty, tz)
+    pe = _bilerp(x00, x10, x01, x11, ty, tz)
+    q0 = _bilerp(a00[0], a00[1], a01[0], a01[1], tx, tz)
+    q1 = _bilerp(a10[0], a10[1], a11[0], a11[1], tx, tz)
+    qe = _bilerp(y0[0], y0[1], y1[0], y1[1], tx, tz)
+    r0 = _bilerp(a00[0], a00[1], a10[0], a10[1], tx, ty)
+    r1 = _bilerp(a01[0], a01[1], a11[0], a11[1], tx, ty)
+    re = _bilerp(z0[0], z0[1], z1[0], z1[1], tx, ty)
+    # No brick beyond: one-sided, the cell's own slope.
+    if px[0] < 0:
+        pe = 2.0 * p0 - p1
+        if tx >= 0.5:
+            pe = 2.0 * p1 - p0
+    if py[0] < 0:
+        qe = 2.0 * q0 - q1
+        if ty >= 0.5:
+            qe = 2.0 * q1 - q0
+    if pz[0] < 0:
+        re = 2.0 * r0 - r1
+        if tz >= 0.5:
+            re = 2.0 * r1 - r0
+    g = wp.vec3(_blend_slope(pe, p0, p1, pe, tx), _blend_slope(qe, q0, q1, qe, ty), _blend_slope(re, r0, r1, re, tz))
+    return wp.cw_mul(g, sdf.inv_sdf_dx) * (sdf.mem_range * (1.0 / 65535.0))
+
+
 def _make_soft_samplers(read_corners):
     @wp.func
     def value(sdf: TextureSDFData, local_pos: wp.vec3) -> float:
@@ -3436,7 +3559,12 @@ def _make_soft_samplers(read_corners):
             loc = _locate_cell(sdf, f)
             if loc.start_slot < SLOT_LINEAR:
                 return _mem_cont_grad(sdf, loc)
-        if wp.static(_GRAD_FD or (_GRAD_CONT and not _CONT_COARSE_ANALYTIC)):
+        if wp.static(_GRAD_CONT2):
+            f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+            loc = _locate_cell(sdf, f)
+            if loc.start_slot < SLOT_LINEAR:
+                return _mem_cont2_grad(sdf, loc)
+        if wp.static(_GRAD_FD or ((_GRAD_CONT or _GRAD_CONT2) and not _CONT_COARSE_ANALYTIC)):
             # The HW stencil in float32: centred differences over one voxel, continuous across cells.
             hx = 0.5 / sdf.inv_sdf_dx[0]
             hy = 0.5 / sdf.inv_sdf_dx[1]
