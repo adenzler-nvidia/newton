@@ -3198,6 +3198,56 @@ def _mem_read_cell_corners(sdf: TextureSDFData, f: wp.vec3) -> tuple[vec8f, floa
     return corners, tx, ty, tz, cell_fraction
 
 
+@wp.func
+def _tex4_read_cell_corners(sdf: TextureSDFData, f: wp.vec3) -> tuple[vec8f, float, float, float, float]:
+    """Point-sampled corners with paired-X texels: four fetches instead of eight."""
+    loc = _locate_cell(sdf, f)
+    is_fine = loc.start_slot < SLOT_LINEAR
+    cx = float(loc.x_base)
+    cy = float(loc.y_base)
+    cz = float(loc.z_base)
+    texture = sdf.coarse_texture
+    cell_fraction = sdf.fine_to_coarse
+    coarse_f = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz) * sdf.fine_to_coarse
+    ox = cx + 0.5
+    oy = cy + 0.5
+    oz = cz + 0.5
+    tx = coarse_f[0] - cx
+    ty = coarse_f[1] - cy
+    tz = coarse_f[2] - cz
+    if is_fine:
+        texture = sdf.subgrid_texture
+        cell_fraction = 1.0
+        ox = float(loc.start_slot & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.ix) - cx * sdf.subgrid_size_f + 0.5
+        oy = float((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.iy) - cy * sdf.subgrid_size_f + 0.5
+        oz = float((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.iz) - cz * sdf.subgrid_size_f + 0.5
+        tx = loc.tx
+        ty = loc.ty
+        tz = loc.tz
+    corners = vec8f()
+    if sdf.paired_samples:
+        v00 = wp.texture_sample(texture, wp.vec3f(ox, oy, oz), dtype=wp.vec2)
+        v10 = wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz), dtype=wp.vec2)
+        v01 = wp.texture_sample(texture, wp.vec3f(ox, oy, oz + 1.0), dtype=wp.vec2)
+        v11 = wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz + 1.0), dtype=wp.vec2)
+        corners = vec8f(v00[0], v00[1], v10[0], v10[1], v01[0], v01[1], v11[0], v11[1])
+    else:
+        corners = vec8f(
+            wp.texture_sample(texture, wp.vec3f(ox, oy, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy + 1.0, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy + 1.0, oz + 1.0), dtype=float),
+        )
+    if is_fine:
+        for k in range(8):
+            corners[k] = corners[k] * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
+    return corners, tx, ty, tz, cell_fraction
+
+
 def _make_soft_samplers(read_corners):
     @wp.func
     def value(sdf: TextureSDFData, local_pos: wp.vec3) -> float:
@@ -3239,12 +3289,13 @@ def _make_soft_samplers(read_corners):
     return value, pair, clamped_value, grad_only
 
 
-if _SDF_SAMPLER in ("sw", "mem"):
+_READERS = {"sw": _read_cell_corners, "sw4": _tex4_read_cell_corners, "mem": _mem_read_cell_corners}
+if _SDF_SAMPLER in _READERS:
     (
         texture_sample_sdf_hw,
         _texture_sample_sdf_hw_pair,
         _texture_sample_sdf_hw_clamped,
         texture_sample_sdf_grad_only_hw,
-    ) = _make_soft_samplers(_read_cell_corners if _SDF_SAMPLER == "sw" else _mem_read_cell_corners)
+    ) = _make_soft_samplers(_READERS[_SDF_SAMPLER])
 elif _SDF_SAMPLER != "hw":
     raise ValueError(f"unknown NEWTON_SDF_SAMPLER={_SDF_SAMPLER}")
