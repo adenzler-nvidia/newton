@@ -167,6 +167,8 @@ class TextureSDFData:
     coarse_nx: int
     coarse_ny: int
     brick_blocks: int
+    mem_min: float
+    mem_range: float
 
 
 # ============================================================================
@@ -3122,7 +3124,19 @@ def _attach_memory_copy(sdf_params, sparse_data, device):
     keep = [coarse_wp]
     data = sparse_data["subgrid_data"]
     n = int(sparse_data["subgrid_size"]) + 1
-    if data.dtype == np.uint16 and data.shape[0] % n == 0 and data.shape[0] > 1:
+    lo = float(sparse_data["subgrids_min_sdf_value"])
+    rng = float(sparse_data["subgrids_sdf_value_range"])
+    if data.dtype == np.uint8:
+        data = data.astype(np.uint16) * np.uint16(257)
+    elif data.dtype == np.float32:
+        # Requantize to uint16 for the memory copy (float32 textures store raw distances).
+        v = data * rng + lo
+        lo, hi = float(v.min()), float(v.max())
+        rng = max(hi - lo, 1.0e-10)
+        data = np.round((v - lo) / rng * 65535.0).astype(np.uint16)
+    sdf_params.mem_min = lo
+    sdf_params.mem_range = rng
+    if data.shape[0] % n == 0 and data.shape[0] > 1:
         nb = data.shape[0] // n
         bricks = data.reshape(nb, n, nb, n, nb, n).transpose(0, 2, 4, 1, 3, 5)
         bricks = np.ascontiguousarray(bricks)  # [bz, by, bx, lz, ly, lx]
@@ -3134,8 +3148,6 @@ def _attach_memory_copy(sdf_params, sparse_data, device):
         sdf_params.bricks16_ptr = wp.uint64(b16.ptr)
         sdf_params.brick_blocks = nb
         keep += [b32, b16]
-    elif _SDF_SAMPLER == "mem" and data.size > 1:
-        raise NotImplementedError("NEWTON_SDF_SAMPLER=mem supports uint16 SDFs only")
     _MEM_KEEPALIVE.append(keep)
 
 
@@ -3192,9 +3204,9 @@ def _mem_read_cell_corners(sdf: TextureSDFData, f: wp.vec3) -> tuple[vec8f, floa
                 float(h[i]), float(h[i + 1]), float(h[i + sy]), float(h[i + sy + 1]),
                 float(h[i + sz]), float(h[i + sz + 1]), float(h[i + sz + sy]), float(h[i + sz + sy + 1]),
             )  # fmt: skip
-        scale = sdf.subgrids_sdf_value_range * inv
+        scale = sdf.mem_range * inv
         for k in range(8):
-            corners[k] = corners[k] * scale + sdf.subgrids_min_sdf_value
+            corners[k] = corners[k] * scale + sdf.mem_min
     return corners, tx, ty, tz, cell_fraction
 
 
