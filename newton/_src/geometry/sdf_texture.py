@@ -3113,6 +3113,7 @@ import os as _os  # noqa: E402
 _SDF_SAMPLER = _os.environ.get("NEWTON_SDF_SAMPLER", "hw")
 _MEM_PAIRED = wp.constant(_os.environ.get("NEWTON_SDF_MEM_PAIRED", "1") == "1")
 _MEM_KEEPALIVE = []
+_FLAT_PROBE = _os.environ.get("NEWTON_SDF_FLAT_PROBE", "1") == "1"
 
 
 def _attach_memory_copy(sdf_params, sparse_data, device):
@@ -3296,7 +3297,18 @@ def _make_soft_samplers(read_corners):
         gx = uy * uz * (c[1] - c[0]) + ty * uz * (c[3] - c[2]) + uy * tz * (c[5] - c[4]) + ty * tz * (c[7] - c[6])
         gy = ux * uz * (c[2] - c[0]) + tx * uz * (c[3] - c[1]) + ux * tz * (c[6] - c[4]) + tx * tz * (c[7] - c[5])
         gz = ux * uy * (c[4] - c[0]) + tx * uy * (c[5] - c[1]) + ux * ty * (c[6] - c[2]) + tx * ty * (c[7] - c[3])
-        return wp.cw_mul(wp.vec3(gx, gy, gz), sdf.inv_sdf_dx) * cell_fraction
+        grad = wp.cw_mul(wp.vec3(gx, gy, gz), sdf.inv_sdf_dx) * cell_fraction
+        if wp.static(_FLAT_PROBE):
+            # The HW stencil's centred difference vanishes on a medial plane, which flags the
+            # contact for planar recovery; the in-cell gradient does not, so probe across it.
+            g2 = wp.length_sq(grad)
+            if g2 > 0.0:
+                h = 0.5 / wp.max(sdf.inv_sdf_dx)
+                n = grad / wp.sqrt(g2)
+                d = (value(sdf, local_pos + n * h) - value(sdf, local_pos - n * h)) / (2.0 * h)
+                if d * d < 1.0e-6:
+                    return wp.vec3(0.0)
+        return grad
 
     return value, pair, clamped_value, grad_only
 
