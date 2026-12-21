@@ -3117,6 +3117,7 @@ _MEM_KEEPALIVE = []
 _FLAT_PROBE = _os.environ.get("NEWTON_SDF_FLAT_PROBE", "1") == "1"
 _GRAD_FD = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "fd"
 _GRAD_CONT = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "cont"
+_CONT_COARSE_ANALYTIC = _os.environ.get("NEWTON_SDF_CONT_COARSE", "fd") == "analytic"
 
 
 def _attach_memory_copy(sdf_params, sparse_data, device):
@@ -3435,7 +3436,7 @@ def _make_soft_samplers(read_corners):
             loc = _locate_cell(sdf, f)
             if loc.start_slot < SLOT_LINEAR:
                 return _mem_cont_grad(sdf, loc)
-        if wp.static(_GRAD_FD or _GRAD_CONT):
+        if wp.static(_GRAD_FD or (_GRAD_CONT and not _CONT_COARSE_ANALYTIC)):
             # The HW stencil in float32: centred differences over one voxel, continuous across cells.
             hx = 0.5 / sdf.inv_sdf_dx[0]
             hy = 0.5 / sdf.inv_sdf_dx[1]
