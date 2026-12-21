@@ -3302,7 +3302,7 @@ def _make_soft_samplers(read_corners):
             # The HW stencil's centred difference vanishes on a medial plane, which flags the
             # contact for planar recovery; the in-cell gradient does not, so probe across it.
             g2 = wp.length_sq(grad)
-            if g2 > 0.0:
+            if g2 > 0.0 and _trilinear(c, tx, ty, tz) < 0.0:
                 h = 0.5 / wp.max(sdf.inv_sdf_dx)
                 n = grad / wp.sqrt(g2)
                 d = (value(sdf, local_pos + n * h) - value(sdf, local_pos - n * h)) / (2.0 * h)
