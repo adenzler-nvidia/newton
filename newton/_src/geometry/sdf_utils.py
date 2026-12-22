@@ -528,6 +528,9 @@ class SDF:
         texture.subgrids_sdf_value_range = float(data["subgrids_sdf_value_range"])
         texture.paired_samples = paired
         texture.scale_baked = bool(data["scale_baked"])
+        from .sdf_texture import _attach_memory_copy  # noqa: PLC0415
+
+        _attach_memory_copy(texture, data, target)
         sdf = SDF(
             data=create_empty_sdf_data(),
             sparse_volume=None,

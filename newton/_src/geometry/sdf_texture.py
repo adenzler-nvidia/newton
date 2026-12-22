@@ -160,6 +160,17 @@ class TextureSDFData:
     # Whether shape_scale was baked into the SDF
     scale_baked: wp.bool
 
+    # Experiment: the same samples in plain global memory (NEWTON_SDF_SAMPLER=mem).
+    coarse_ptr: wp.uint64  # float32 [z, y, x]
+    bricks_ptr: wp.uint64  # uint32 per sample: uint16 at x | uint16 at x+1 << 16, one brick per subgrid
+    bricks16_ptr: wp.uint64  # uint16 per sample, same brick layout
+    bricksp_ptr: wp.uint64  # like bricks_ptr, with a one-sample apron from the neighbouring cells
+    coarse_nx: int
+    coarse_ny: int
+    brick_blocks: int
+    mem_min: float
+    mem_range: float
+
 
 # ============================================================================
 # Sparse SDF Construction Kernels
@@ -2617,6 +2628,7 @@ def create_sparse_sdf_textures(
     sdf_params.subgrids_sdf_value_range = sparse_data["subgrids_sdf_value_range"]
     sdf_params.paired_samples = paired_samples
     sdf_params.scale_baked = False
+    _attach_memory_copy(sdf_params, sparse_data, device)
 
     return sdf_params, coarse_tex, subgrid_tex
 
@@ -3090,3 +3102,512 @@ def compute_isomesh_from_texture_sdf(
     faces_np = np.arange(3 * num_faces).reshape(-1, 3)
     faces_np = faces_np[:, ::-1]
     return Mesh(verts_np, faces_np)
+
+
+# ============================================================================
+# Experiment: software trilinear interpolation, from point-sampled textures
+# (NEWTON_SDF_SAMPLER=sw) or from plain global memory (NEWTON_SDF_SAMPLER=mem)
+# ============================================================================
+
+import os as _os  # noqa: E402
+
+_SDF_SAMPLER = _os.environ.get("NEWTON_SDF_SAMPLER", "hw")
+_MEM_PAIRED = wp.constant(_os.environ.get("NEWTON_SDF_MEM_PAIRED", "1") == "1")
+_MEM_KEEPALIVE = []
+_FLAT_PROBE = _os.environ.get("NEWTON_SDF_FLAT_PROBE", "1") == "1"
+_GRAD_FD = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "fd"
+_GRAD_CONT = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "cont"
+_GRAD_CONT2 = _os.environ.get("NEWTON_SDF_GRAD", "analytic") == "cont2"
+_CONT_COARSE_ANALYTIC = _os.environ.get("NEWTON_SDF_CONT_COARSE", "fd") == "analytic"
+
+
+def _attach_memory_copy(sdf_params, sparse_data, device):
+    coarse = np.ascontiguousarray(sparse_data["coarse_sdf"], dtype=np.float32)
+    sdf_params.coarse_nx = int(coarse.shape[2])
+    sdf_params.coarse_ny = int(coarse.shape[1])
+    coarse_wp = wp.array(coarse.ravel(), dtype=wp.float32, device=device)
+    sdf_params.coarse_ptr = wp.uint64(coarse_wp.ptr)
+    keep = [coarse_wp]
+    data = sparse_data["subgrid_data"]
+    n = int(sparse_data["subgrid_size"]) + 1
+    lo = float(sparse_data["subgrids_min_sdf_value"])
+    rng = float(sparse_data["subgrids_sdf_value_range"])
+    if data.dtype == np.uint8:
+        data = data.astype(np.uint16) * np.uint16(257)
+    elif data.dtype == np.float32:
+        # Requantize to uint16 for the memory copy (float32 textures store raw distances).
+        v = data * rng + lo
+        lo, hi = float(v.min()), float(v.max())
+        rng = max(hi - lo, 1.0e-10)
+        data = np.round((v - lo) / rng * 65535.0).astype(np.uint16)
+    sdf_params.mem_min = lo
+    sdf_params.mem_range = rng
+    if data.shape[0] % n == 0 and data.shape[0] > 1:
+        nb = data.shape[0] // n
+        bricks = data.reshape(nb, n, nb, n, nb, n).transpose(0, 2, 4, 1, 3, 5)
+        bricks = np.ascontiguousarray(bricks)  # [bz, by, bx, lz, ly, lx]
+        hi = np.concatenate([bricks[..., 1:], bricks[..., -1:]], axis=-1)
+        packed = bricks.astype(np.uint32) | (hi.astype(np.uint32) << np.uint32(16))
+        b32 = wp.array(packed.ravel(), dtype=wp.uint32, device=device)
+        b16 = wp.array(bricks.ravel(), dtype=wp.uint16, device=device)
+        sdf_params.bricks_ptr = wp.uint64(b32.ptr)
+        sdf_params.bricks16_ptr = wp.uint64(b16.ptr)
+        sdf_params.brick_blocks = nb
+        keep += [b32, b16]
+        if _GRAD_CONT:
+            bp = _padded_bricks(sparse_data, bricks, nb, n, lo, rng)
+            hi = np.concatenate([bp[..., 1:], bp[..., -1:]], axis=-1)
+            bpp = wp.array((bp.astype(np.uint32) | (hi.astype(np.uint32) << np.uint32(16))).ravel(), dtype=wp.uint32, device=device)
+            sdf_params.bricksp_ptr = wp.uint64(bpp.ptr)
+            keep.append(bpp)
+    _MEM_KEEPALIVE.append(keep)
+
+
+def _padded_bricks(sparse_data, bricks, nb, n, lo, rng):
+    """Bricks [bz, by, bx, lz, ly, lx] with a one-node apron holding what the runtime reads beyond the brick."""
+    s8 = int(sparse_data["subgrid_size"])
+    slots = sparse_data["subgrid_start_slots"]  # [x, y, z]
+    coarse = sparse_data["coarse_sdf"].astype(np.float32)  # [z, y, x]
+    w, h, d = slots.shape
+    n2 = n + 2
+    out = np.zeros((nb, nb, nb, n2, n2, n2), dtype=np.float32)
+    dec = bricks.astype(np.float32) * (rng / 65535.0) + lo  # [bz, by, bx, lz, ly, lx]
+    out[:, :, :, 1:-1, 1:-1, 1:-1] = dec
+    real = np.argwhere(slots < int(SLOT_LINEAR))  # coarse cells with a brick
+    sl = slots[real[:, 0], real[:, 1], real[:, 2]].astype(np.int64)
+    bxyz = np.stack([sl & 0x3FF, (sl >> 10) & 0x3FF, (sl >> 20) & 0x3FF], axis=1)
+    loc = np.stack(np.meshgrid(*[np.arange(-1, n + 1)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)  # (x, y, z)
+    apron = loc[np.any((loc < 0) | (loc > n - 1), axis=1)]
+    for k0 in range(0, len(real), 4096):
+        cell = real[k0 : k0 + 4096]
+        blk = bxyz[k0 : k0 + 4096]
+        g = cell[:, None, :] * s8 + apron[None, :, :]  # global fine node (x, y, z)
+        g = np.clip(g, 0, np.array([w, h, d]) * s8)
+        c = np.minimum(g // s8, np.array([w, h, d]) - 1)
+        lc = g - c * s8
+        ns = slots[c[..., 0], c[..., 1], c[..., 2]].astype(np.int64)
+        isreal = ns < int(SLOT_LINEAR)
+        nbk = np.stack([ns & 0x3FF, (ns >> 10) & 0x3FF, (ns >> 20) & 0x3FF], axis=-1)
+        nbk = np.where(isreal[..., None], nbk, 0)
+        v_fine = dec[nbk[..., 2], nbk[..., 1], nbk[..., 0], lc[..., 2], lc[..., 1], lc[..., 0]]
+        f = g / float(s8)
+        i = np.clip(np.floor(f).astype(np.int64), 0, np.array([w, h, d]) - 1)
+        t = (f - i).astype(np.float32)
+        v_coarse = np.zeros(g.shape[:2], dtype=np.float32)
+        for dz in (0, 1):
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    wgt = (t[..., 0] if dx else 1 - t[..., 0]) * (t[..., 1] if dy else 1 - t[..., 1]) * (t[..., 2] if dz else 1 - t[..., 2])
+                    v_coarse += wgt * coarse[i[..., 2] + dz, i[..., 1] + dy, i[..., 0] + dx]
+        v = np.where(isreal, v_fine, v_coarse)
+        out[blk[:, None, 2], blk[:, None, 1], blk[:, None, 0], apron[None, :, 2] + 1, apron[None, :, 1] + 1, apron[None, :, 0] + 1] = v
+    return np.clip(np.round((out - lo) / rng * 65535.0), 0, 65535).astype(np.uint16)
+
+
+@wp.func
+def _mem_read_cell_corners(sdf: TextureSDFData, f: wp.vec3) -> tuple[vec8f, float, float, float, float]:
+    loc = _locate_cell(sdf, f)
+    tx = loc.tx
+    ty = loc.ty
+    tz = loc.tz
+    cell_fraction = float(1.0)
+    corners = vec8f()
+    if loc.start_slot >= SLOT_LINEAR:
+        cell_fraction = sdf.fine_to_coarse
+        coarse_f = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz) * sdf.fine_to_coarse
+        tx = coarse_f[0] - float(loc.x_base)
+        ty = coarse_f[1] - float(loc.y_base)
+        tz = coarse_f[2] - float(loc.z_base)
+        c = wp.array(ptr=sdf.coarse_ptr, shape=(1 << 30,), dtype=wp.float32)
+        sx = 1
+        sy = sdf.coarse_nx
+        sz = sdf.coarse_nx * sdf.coarse_ny
+        i = loc.z_base * sz + loc.y_base * sy + loc.x_base
+        corners = vec8f(
+            c[i], c[i + sx], c[i + sy], c[i + sy + sx], c[i + sz], c[i + sz + sx], c[i + sz + sy], c[i + sz + sy + sx]
+        )
+    else:
+        n = sdf.subgrid_size + 1
+        nb = sdf.brick_blocks
+        bx = int(loc.start_slot & wp.uint32(0x3FF))
+        by = int((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
+        bz = int((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
+        lx = loc.ix - loc.x_base * sdf.subgrid_size
+        ly = loc.iy - loc.y_base * sdf.subgrid_size
+        lz = loc.iz - loc.z_base * sdf.subgrid_size
+        i = ((((bz * nb + by) * nb + bx) * n + lz) * n + ly) * n + lx
+        sy = n
+        sz = n * n
+        inv = 1.0 / 65535.0
+        if wp.static(_MEM_PAIRED):
+            b = wp.array(ptr=sdf.bricks_ptr, shape=(1 << 30,), dtype=wp.uint32)
+            w00 = b[i]
+            w10 = b[i + sy]
+            w01 = b[i + sz]
+            w11 = b[i + sz + sy]
+            m = wp.uint32(0xFFFF)
+            s16 = wp.uint32(16)
+            corners = vec8f(
+                float(w00 & m), float(w00 >> s16), float(w10 & m), float(w10 >> s16),
+                float(w01 & m), float(w01 >> s16), float(w11 & m), float(w11 >> s16),
+            )  # fmt: skip
+        else:
+            h = wp.array(ptr=sdf.bricks16_ptr, shape=(1 << 30,), dtype=wp.uint16)
+            corners = vec8f(
+                float(h[i]), float(h[i + 1]), float(h[i + sy]), float(h[i + sy + 1]),
+                float(h[i + sz]), float(h[i + sz + 1]), float(h[i + sz + sy]), float(h[i + sz + sy + 1]),
+            )  # fmt: skip
+        scale = sdf.mem_range * inv
+        for k in range(8):
+            corners[k] = corners[k] * scale + sdf.mem_min
+    return corners, tx, ty, tz, cell_fraction
+
+
+@wp.func
+def _tex4_read_cell_corners(sdf: TextureSDFData, f: wp.vec3) -> tuple[vec8f, float, float, float, float]:
+    """Point-sampled corners with paired-X texels: four fetches instead of eight."""
+    loc = _locate_cell(sdf, f)
+    is_fine = loc.start_slot < SLOT_LINEAR
+    cx = float(loc.x_base)
+    cy = float(loc.y_base)
+    cz = float(loc.z_base)
+    texture = sdf.coarse_texture
+    cell_fraction = sdf.fine_to_coarse
+    coarse_f = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz) * sdf.fine_to_coarse
+    ox = cx + 0.5
+    oy = cy + 0.5
+    oz = cz + 0.5
+    tx = coarse_f[0] - cx
+    ty = coarse_f[1] - cy
+    tz = coarse_f[2] - cz
+    if is_fine:
+        texture = sdf.subgrid_texture
+        cell_fraction = 1.0
+        ox = float(loc.start_slot & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.ix) - cx * sdf.subgrid_size_f + 0.5
+        oy = float((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.iy) - cy * sdf.subgrid_size_f + 0.5
+        oz = float((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF)) * sdf.subgrid_samples_f + float(loc.iz) - cz * sdf.subgrid_size_f + 0.5
+        tx = loc.tx
+        ty = loc.ty
+        tz = loc.tz
+    corners = vec8f()
+    if sdf.paired_samples:
+        v00 = wp.texture_sample(texture, wp.vec3f(ox, oy, oz), dtype=wp.vec2)
+        v10 = wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz), dtype=wp.vec2)
+        v01 = wp.texture_sample(texture, wp.vec3f(ox, oy, oz + 1.0), dtype=wp.vec2)
+        v11 = wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz + 1.0), dtype=wp.vec2)
+        corners = vec8f(v00[0], v00[1], v10[0], v10[1], v01[0], v01[1], v11[0], v11[1])
+    else:
+        corners = vec8f(
+            wp.texture_sample(texture, wp.vec3f(ox, oy, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy + 1.0, oz), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox, oy + 1.0, oz + 1.0), dtype=float),
+            wp.texture_sample(texture, wp.vec3f(ox + 1.0, oy + 1.0, oz + 1.0), dtype=float),
+        )
+    if is_fine:
+        for k in range(8):
+            corners[k] = corners[k] * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
+    return corners, tx, ty, tz, cell_fraction
+
+
+@wp.func
+def _bilerp(a00: float, a10: float, a01: float, a11: float, u: float, v: float) -> float:
+    b0 = a00 + (a10 - a00) * u
+    b1 = a01 + (a11 - a01) * u
+    return b0 + (b1 - b0) * v
+
+
+@wp.func
+def _blend_slope(pe_lo: float, p0: float, p1: float, pe_hi: float, t: float) -> float:
+    """Centred difference over one voxel of a piecewise-linear profile: blends neighbouring cell slopes."""
+    if t < 0.5:
+        return (p0 - pe_lo) + (t + 0.5) * ((p1 - p0) - (p0 - pe_lo))
+    return (p1 - p0) + (t - 0.5) * ((pe_hi - p1) - (p1 - p0))
+
+
+@wp.func
+def _mem_cont_grad(sdf: TextureSDFData, loc: _CellLookup) -> wp.vec3:
+    """The HW centred-difference gradient from one brick read: 8 corners plus 3 adjacent 2x2 patches."""
+    n = sdf.subgrid_size + 1
+    n2 = n + 2
+    nb = sdf.brick_blocks
+    bx = int(loc.start_slot & wp.uint32(0x3FF))
+    by = int((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
+    bz = int((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
+    lx = loc.ix - loc.x_base * sdf.subgrid_size + 1
+    ly = loc.iy - loc.y_base * sdf.subgrid_size + 1
+    lz = loc.iz - loc.z_base * sdf.subgrid_size + 1
+    base = ((bz * nb + by) * nb + bx) * n2 * n2 * n2
+    sy = n2
+    sz = n2 * n2
+    i = base + lz * sz + ly * sy + lx
+    b = wp.array(ptr=sdf.bricksp_ptr, shape=(1 << 30,), dtype=wp.uint32)
+    tx = loc.tx
+    ty = loc.ty
+    tz = loc.tz
+    xo = int(-1)
+    if tx >= 0.5:
+        xo = 1
+    yo = int(-1)
+    if ty >= 0.5:
+        yo = 2
+    zo = int(-1)
+    if tz >= 0.5:
+        zo = 2
+    w00 = b[i]
+    w10 = b[i + sy]
+    w01 = b[i + sz]
+    w11 = b[i + sz + sy]
+    x00 = b[i + xo]
+    x10 = b[i + xo + sy]
+    x01 = b[i + xo + sz]
+    x11 = b[i + xo + sz + sy]
+    y0 = b[i + yo * sy]
+    y1 = b[i + yo * sy + sz]
+    z0 = b[i + zo * sz]
+    z1 = b[i + zo * sz + sy]
+    m = wp.uint32(0xFFFF)
+    k = wp.uint32(16)
+    c000 = float(w00 & m)
+    c100 = float(w00 >> k)
+    c010 = float(w10 & m)
+    c110 = float(w10 >> k)
+    c001 = float(w01 & m)
+    c101 = float(w01 >> k)
+    c011 = float(w11 & m)
+    c111 = float(w11 >> k)
+    # x: plane at lx-1 (low half of the pair at lx-1) or lx+2 (high half of the pair at lx+1)
+    e00 = float(x00 & m)
+    e10 = float(x10 & m)
+    e01 = float(x01 & m)
+    e11 = float(x11 & m)
+    if tx >= 0.5:
+        e00 = float(x00 >> k)
+        e10 = float(x10 >> k)
+        e01 = float(x01 >> k)
+        e11 = float(x11 >> k)
+    p0 = _bilerp(c000, c010, c001, c011, ty, tz)
+    p1 = _bilerp(c100, c110, c101, c111, ty, tz)
+    pe = _bilerp(e00, e10, e01, e11, ty, tz)
+    gx = _blend_slope(pe, p0, p1, pe, tx)
+    q0 = _bilerp(c000, c100, c001, c101, tx, tz)
+    q1 = _bilerp(c010, c110, c011, c111, tx, tz)
+    qe = _bilerp(float(y0 & m), float(y0 >> k), float(y1 & m), float(y1 >> k), tx, tz)
+    gy = _blend_slope(qe, q0, q1, qe, ty)
+    r0 = _bilerp(c000, c100, c010, c110, tx, ty)
+    r1 = _bilerp(c001, c101, c011, c111, tx, ty)
+    re = _bilerp(float(z0 & m), float(z0 >> k), float(z1 & m), float(z1 >> k), tx, ty)
+    gz = _blend_slope(re, r0, r1, re, tz)
+    return wp.cw_mul(wp.vec3(gx, gy, gz), sdf.inv_sdf_dx) * (sdf.mem_range * (1.0 / 65535.0))
+
+
+@wp.func
+def _brick_base(sdf: TextureSDFData, slot: wp.uint32) -> int:
+    n = sdf.subgrid_size + 1
+    nb = sdf.brick_blocks
+    bx = int(slot & wp.uint32(0x3FF))
+    by = int((slot >> wp.uint32(10)) & wp.uint32(0x3FF))
+    bz = int((slot >> wp.uint32(20)) & wp.uint32(0x3FF))
+    return ((bz * nb + by) * nb + bx) * n * n * n
+
+
+@wp.func
+def _ld_pair(sdf: TextureSDFData, i: int) -> wp.vec2:
+    if wp.static(_MEM_PAIRED):
+        w = wp.array(ptr=sdf.bricks_ptr, shape=(1 << 30,), dtype=wp.uint32)[i]
+        return wp.vec2(float(w & wp.uint32(0xFFFF)), float(w >> wp.uint32(16)))
+    h = wp.array(ptr=sdf.bricks16_ptr, shape=(1 << 30,), dtype=wp.uint16)
+    return wp.vec2(float(h[i]), float(h[i + 1]))
+
+
+@wp.func
+def _ld_one(sdf: TextureSDFData, i: int) -> float:
+    if wp.static(_MEM_PAIRED):
+        return float(wp.array(ptr=sdf.bricks_ptr, shape=(1 << 30,), dtype=wp.uint32)[i] & wp.uint32(0xFFFF))
+    return float(wp.array(ptr=sdf.bricks16_ptr, shape=(1 << 30,), dtype=wp.uint16)[i])
+
+
+@wp.func
+def _plane_source(sdf: TextureSDFData, base: int, e: int, axis: int, loc: _CellLookup) -> wp.vec2i:
+    """(brick base, local index) holding plane ``e`` along ``axis``; base -1 when no brick holds it."""
+    s8 = sdf.subgrid_size
+    if e >= 0 and e <= s8:
+        return wp.vec2i(base, e)
+    d = 1
+    le = e - s8
+    if e < 0:
+        d = -1
+        le = e + s8
+    cx = loc.x_base
+    cy = loc.y_base
+    cz = loc.z_base
+    slots = sdf.subgrid_start_slots
+    if axis == 0:
+        cx = cx + d
+    elif axis == 1:
+        cy = cy + d
+    else:
+        cz = cz + d
+    if cx < 0 or cy < 0 or cz < 0 or cx >= slots.shape[0] or cy >= slots.shape[1] or cz >= slots.shape[2]:
+        return wp.vec2i(-1, 0)
+    slot = slots[cx, cy, cz]
+    if slot >= SLOT_LINEAR:
+        return wp.vec2i(-1, 0)
+    return wp.vec2i(_brick_base(sdf, slot), le)
+
+
+@wp.func
+def _mem_cont2_grad(sdf: TextureSDFData, loc: _CellLookup) -> wp.vec3:
+    """The HW centred-difference gradient from unpadded bricks; planes beyond the brick come from its neighbour."""
+    n = sdf.subgrid_size + 1
+    sy = n
+    sz = n * n
+    base = _brick_base(sdf, loc.start_slot)
+    lx = loc.ix - loc.x_base * sdf.subgrid_size
+    ly = loc.iy - loc.y_base * sdf.subgrid_size
+    lz = loc.iz - loc.z_base * sdf.subgrid_size
+    tx = loc.tx
+    ty = loc.ty
+    tz = loc.tz
+    ex = lx - 1
+    if tx >= 0.5:
+        ex = lx + 2
+    ey = ly - 1
+    if ty >= 0.5:
+        ey = ly + 2
+    ez = lz - 1
+    if tz >= 0.5:
+        ez = lz + 2
+    px = _plane_source(sdf, base, ex, 0, loc)
+    py = _plane_source(sdf, base, ey, 1, loc)
+    pz = _plane_source(sdf, base, ez, 2, loc)
+    i = base + lz * sz + ly * sy + lx
+    a00 = _ld_pair(sdf, i)
+    a10 = _ld_pair(sdf, i + sy)
+    a01 = _ld_pair(sdf, i + sz)
+    a11 = _ld_pair(sdf, i + sz + sy)
+    ix = wp.max(px[0], 0) + lz * sz + ly * sy + px[1]
+    x00 = _ld_one(sdf, ix)
+    x10 = _ld_one(sdf, ix + sy)
+    x01 = _ld_one(sdf, ix + sz)
+    x11 = _ld_one(sdf, ix + sz + sy)
+    iy = wp.max(py[0], 0) + lz * sz + py[1] * sy + lx
+    y0 = _ld_pair(sdf, iy)
+    y1 = _ld_pair(sdf, iy + sz)
+    iz = wp.max(pz[0], 0) + pz[1] * sz + ly * sy + lx
+    z0 = _ld_pair(sdf, iz)
+    z1 = _ld_pair(sdf, iz + sy)
+    p0 = _bilerp(a00[0], a10[0], a01[0], a11[0], ty, tz)
+    p1 = _bilerp(a00[1], a10[1], a01[1], a11[1], ty, tz)
+    pe = _bilerp(x00, x10, x01, x11, ty, tz)
+    q0 = _bilerp(a00[0], a00[1], a01[0], a01[1], tx, tz)
+    q1 = _bilerp(a10[0], a10[1], a11[0], a11[1], tx, tz)
+    qe = _bilerp(y0[0], y0[1], y1[0], y1[1], tx, tz)
+    r0 = _bilerp(a00[0], a00[1], a10[0], a10[1], tx, ty)
+    r1 = _bilerp(a01[0], a01[1], a11[0], a11[1], tx, ty)
+    re = _bilerp(z0[0], z0[1], z1[0], z1[1], tx, ty)
+    # No brick beyond: one-sided, the cell's own slope.
+    if px[0] < 0:
+        pe = 2.0 * p0 - p1
+        if tx >= 0.5:
+            pe = 2.0 * p1 - p0
+    if py[0] < 0:
+        qe = 2.0 * q0 - q1
+        if ty >= 0.5:
+            qe = 2.0 * q1 - q0
+    if pz[0] < 0:
+        re = 2.0 * r0 - r1
+        if tz >= 0.5:
+            re = 2.0 * r1 - r0
+    g = wp.vec3(_blend_slope(pe, p0, p1, pe, tx), _blend_slope(qe, q0, q1, qe, ty), _blend_slope(re, r0, r1, re, tz))
+    return wp.cw_mul(g, sdf.inv_sdf_dx) * (sdf.mem_range * (1.0 / 65535.0))
+
+
+def _make_soft_samplers(read_corners):
+    @wp.func
+    def value(sdf: TextureSDFData, local_pos: wp.vec3) -> float:
+        clamped = wp.min(wp.max(local_pos, sdf.sdf_box_lower), sdf.sdf_box_upper)
+        diff = local_pos - clamped
+        diff_mag = wp.length(diff)
+        f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+        corners, tx, ty, tz, cell_fraction = read_corners(sdf, f)
+        return _trilinear(corners, tx, ty, tz) + diff_mag
+
+    @wp.func
+    def pair(sdf: TextureSDFData, p0: wp.vec3, p1: wp.vec3) -> wp.vec2f:
+        return wp.vec2f(value(sdf, p0), value(sdf, p1))
+
+    @wp.func
+    def clamped_value(sdf: TextureSDFData, clamped: wp.vec3, diff_mag: float) -> float:
+        f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+        corners, tx, ty, tz, cell_fraction = read_corners(sdf, f)
+        return _trilinear(corners, tx, ty, tz) + diff_mag
+
+    @wp.func
+    def grad_only(sdf: TextureSDFData, local_pos: wp.vec3) -> wp.vec3:
+        clamped = wp.min(wp.max(local_pos, sdf.sdf_box_lower), sdf.sdf_box_upper)
+        diff = local_pos - clamped
+        if diff[0] != 0.0 or diff[1] != 0.0 or diff[2] != 0.0:
+            diff_mag = wp.length(diff)
+            if diff_mag > 0.0:
+                return diff / diff_mag
+        if wp.static(_GRAD_CONT):
+            f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+            loc = _locate_cell(sdf, f)
+            if loc.start_slot < SLOT_LINEAR:
+                return _mem_cont_grad(sdf, loc)
+        if wp.static(_GRAD_CONT2):
+            f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+            loc = _locate_cell(sdf, f)
+            if loc.start_slot < SLOT_LINEAR:
+                return _mem_cont2_grad(sdf, loc)
+        if wp.static(_GRAD_FD or ((_GRAD_CONT or _GRAD_CONT2) and not _CONT_COARSE_ANALYTIC)):
+            # The HW stencil in float32: centred differences over one voxel, continuous across cells.
+            hx = 0.5 / sdf.inv_sdf_dx[0]
+            hy = 0.5 / sdf.inv_sdf_dx[1]
+            hz = 0.5 / sdf.inv_sdf_dx[2]
+            ex = wp.vec3(hx, 0.0, 0.0)
+            ey = wp.vec3(0.0, hy, 0.0)
+            ez = wp.vec3(0.0, 0.0, hz)
+            return wp.vec3(
+                (value(sdf, local_pos + ex) - value(sdf, local_pos - ex)) * sdf.inv_sdf_dx[0],
+                (value(sdf, local_pos + ey) - value(sdf, local_pos - ey)) * sdf.inv_sdf_dx[1],
+                (value(sdf, local_pos + ez) - value(sdf, local_pos - ez)) * sdf.inv_sdf_dx[2],
+            )
+        f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+        c, tx, ty, tz, cell_fraction = read_corners(sdf, f)
+        ux = 1.0 - tx
+        uy = 1.0 - ty
+        uz = 1.0 - tz
+        gx = uy * uz * (c[1] - c[0]) + ty * uz * (c[3] - c[2]) + uy * tz * (c[5] - c[4]) + ty * tz * (c[7] - c[6])
+        gy = ux * uz * (c[2] - c[0]) + tx * uz * (c[3] - c[1]) + ux * tz * (c[6] - c[4]) + tx * tz * (c[7] - c[5])
+        gz = ux * uy * (c[4] - c[0]) + tx * uy * (c[5] - c[1]) + ux * ty * (c[6] - c[2]) + tx * ty * (c[7] - c[3])
+        grad = wp.cw_mul(wp.vec3(gx, gy, gz), sdf.inv_sdf_dx) * cell_fraction
+        if wp.static(_FLAT_PROBE):
+            # The HW stencil's centred difference vanishes on a medial plane, which flags the
+            # contact for planar recovery; the in-cell gradient does not, so probe across it.
+            g2 = wp.length_sq(grad)
+            if g2 > 0.0 and _trilinear(c, tx, ty, tz) < 0.0:
+                h = 0.5 / wp.max(sdf.inv_sdf_dx)
+                n = grad / wp.sqrt(g2)
+                d = (value(sdf, local_pos + n * h) - value(sdf, local_pos - n * h)) / (2.0 * h)
+                if d * d < 1.0e-6:
+                    return wp.vec3(0.0)
+        return grad
+
+    return value, pair, clamped_value, grad_only
+
+
+_READERS = {"sw": _read_cell_corners, "sw4": _tex4_read_cell_corners, "mem": _mem_read_cell_corners}
+if _SDF_SAMPLER in _READERS:
+    (
+        texture_sample_sdf_hw,
+        _texture_sample_sdf_hw_pair,
+        _texture_sample_sdf_hw_clamped,
+        texture_sample_sdf_grad_only_hw,
+    ) = _make_soft_samplers(_READERS[_SDF_SAMPLER])
+elif _SDF_SAMPLER != "hw":
+    raise ValueError(f"unknown NEWTON_SDF_SAMPLER={_SDF_SAMPLER}")
